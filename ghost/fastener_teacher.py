@@ -178,6 +178,15 @@ class TeacherConfig:
     # it is the right nut and any orientation counts in the tray, so carry it (lowered by the on-edge height) instead
     # of putting it down, pushing it over and grasping it again (~150 steps; the push can send it out of view).
     onedge_tray_keep: bool = False
+    # onedge_grasp (#168): a small nut (across flats <= onedge_grasp_max_af: M12, M16, M20) read ON EDGE with a TRAY
+    # goal is grasped on edge, the pads across its thickness (closing along its axis, no 60 deg turns), instead of
+    # being pushed over (any orientation counts in the tray). The M12 never tips (two pushes, ~150 steps), then the
+    # flat-nut grasp 'as is' closes 60 deg off its axis and its soft-close target (AF - 6 mm = 12 mm) is wider than
+    # the 10.8 mm thickness: misses at the right spot and carry drops (loss audit, nut grasp-miss loops).
+    # At most onedge_grasp_max such grasps per part, then the push path as before.
+    onedge_grasp: bool = True  # sub12: on (#175);
+    onedge_grasp_max_af: float = 0.0305
+    onedge_grasp_max: int = 2
     touch_keep_only: bool = False    # a touch reject with no other candidate of that kit keeps the part (best
                                      # size match) instead of skipping the goal. Off: a decoy in a seat zeroes the
                                      # whole rep, a skipped goal loses only that goal
@@ -288,7 +297,15 @@ class TeacherConfig:
     servo_floor: float = 0.0    # m/s: the servo-model guard never slows a step under this commanded flange speed
     small_grasp_min_gap: float = 0.003  # washers and nuts under 20 mm across: any reading above this is a hold
     soft_close_depth: float = 0.008  # thin washers: close to a gap this far under the OD (a full squeeze flips
-                                     # it onto its edge between the pads); 0 = close fully
+                                     # it onto its edge between the pads); 0 = close fully. #166: 0.002 holds the
+                                     # ring across its diameter instead of on its edge (fewer carry slips; camera
+                                     # A/B on sub10 in the PR); 0.001 squeezes it out, 0.003-0.004 still pinch the edge
+    soft_final_depth: float = 0.002  # sub12: on (#167); (flag, default 0 = off; m, e.g. 0.002) a thin washer caught by the soft close
+                                    # and passed by the touch-size check (both at the calibrated soft_close_depth
+                                    # readings): re-grip to this far under the OD for the lift and the carry, across
+                                    # the diameter instead of on the edge (the 8 mm pinch slips out in the carry)
+    soft_final_centre: bool = False  # ... first centre it with one 90-deg squeeze (on the table)
+    soft_final_open: float = 0.003   # ... pad gap over the OD the pads open to before the re-close (m)
     soft_close_nut: float = 0.006     # nuts under 20 mm across (M12): the same partial close; a full close
                                       # squeezes the M12 nut out of the pads (sim: gap reads 0, 0/6 grasps)
     thin_washer_lift: float = 0.0068  # how far a thin washer rides up the pads when they close (in-hand frame)
@@ -403,6 +420,8 @@ class Teacher:
         self._base_look: dict[str, np.ndarray] = {}   # wob_tip_look: standing-bolt axis xy from the empty-hand look
         self._grasp_abort: str | None = None   # part whose grasp _grasp_at aborted at the hover (onedge_abort)
         self._held_onedge: str | None = None   # onedge_tray_keep: the held nut is on edge between the pads
+        self._oe_grasps: dict[str, int] = {}   # onedge_grasp: on-edge grasps per part
+        self._oe_now: str | None = None        # onedge_grasp: the part the current grasp holds on edge
         self._held_onedge_h: float | None = None   # ... site height above the table when it was grasped
         self._lying_ax: dict[str, np.ndarray] = {}    # bolt -> last horizontal head direction seen lying
         self.head_missed: set[str] = set()      # bolts whose head grasp missed once: shank grasp from then on
@@ -1284,6 +1303,38 @@ class Teacher:
             return self._site_for_pad_tip(p, Rs, g.across_flats, tip_z), Rs
 
         yield from self._grasp_at(name, *pose(), width=g.across_flats, approach=DOWN, track=pose)
+
+    def _onedge_grasp_ok(self, name: str, g, seat, st: str) -> bool:
+        """(onedge_grasp) grasp this nut on edge: small, read on edge, tray goal, its axis known, within the cap."""
+        cfg = self.cfg
+        if not cfg.onedge_grasp or g.shape != "nut" or st != "on_edge" or seat is None or seat.kind != TRAY:
+            return False
+        if g.across_flats > cfg.onedge_grasp_max_af + 1e-9 or self._oe_grasps.get(name, 0) >= cfg.onedge_grasp_max:
+            return False
+        ax = np.array(self.s.parts[name].R[:, 2], float)
+        return float(np.linalg.norm(ax[:2])) > 0.5
+
+    def pick_onedge_nut(self, name: str) -> Iterator[Action]:
+        """(onedge_grasp) A nut on one of its side flats, top-down: pads on its two end faces (closing along its
+        horizontal axis, either way round), pad tips just above the table."""
+        g = self.s.parts[name].kit
+        cfg = self.cfg
+        lax: dict[str, np.ndarray] = {}
+
+        def pose():
+            p, R = self.pose(name)
+            ax = np.array(R[:, 2], float)
+            ax[2] = 0.0
+            if float(np.linalg.norm(ax)) < 0.5:          # the estimate flickered to flat: keep the last axis
+                ax = lax.get("a", np.array([1.0, 0.0, 0.0]))
+            else:
+                ax = ax / np.linalg.norm(ax)
+                lax["a"] = ax
+            p = np.array([p[0], p[1], self.s.table_z + 0.5 * g.across_flats])
+            Rs = self._topdown_R(ax, sym=math.pi, p=p)
+            return self._site_for_pad_tip(p, Rs, g.thickness, self.s.table_z + cfg.pad_table_clear), Rs
+
+        yield from self._grasp_at(name, *pose(), width=g.thickness, approach=DOWN, track=pose)
 
     def pick_washer(self, name: str) -> Iterator[Action]:
         g = self.s.parts[name].kit
@@ -2600,8 +2651,14 @@ class Teacher:
             self._picked_state = st
             self.trace.events.append(f"{self.step}: {name} attempt {attempt + 1} state {st}")
             hist = self.pushes.setdefault(name, [])
+            self._oe_now = None
+            oe = self._onedge_grasp_ok(name, g, seat, st)
             stuck = len(hist) >= self.cfg.push_max_unchanged and all(h == st for h in hist[-self.cfg.push_max_unchanged:])
-            if stuck and not self.inhand_reliable:
+            if oe:
+                self._oe_grasps[name] = self._oe_grasps.get(name, 0) + 1
+                self.trace.events.append(f"{self.step}: {name} on edge, tray goal: grasp it on edge "
+                                         f"(try {self._oe_grasps[name]})")
+            elif stuck and not self.inhand_reliable:
                 # pushed twice and still reported the same: the push misses it, or the reading is wrong (a lying
                 # bolt read as standing, a flat nut as on edge). Grasp it as if it were down.
                 self.trace.events.append(f"{self.step}: {name} still '{st}' after {len(hist)} pushes: grasp it as is")
@@ -2609,7 +2666,7 @@ class Teacher:
                 self._picked_state = st
                 if g.shape == "nut":
                     self.force_flat.add(name)      # pose() then aims at a flat nut, not the on-edge reading
-            if g.shape == "nut" and st == "on_edge":
+            if g.shape == "nut" and st == "on_edge" and not oe:
                 hist.append(st)
                 self._reacq_lost = None
                 yield from self.push_over_nut(name)
@@ -2638,6 +2695,10 @@ class Teacher:
                     yield from self.pick_standing_bolt_coaxial(name)
                 else:
                     yield from self.pick_side_bolt(name)
+            elif g.shape == "nut" and oe:
+                yield from self.pick_onedge_nut(name)
+                if self.grasped(name):
+                    self._oe_now = name
             elif g.shape == "nut":
                 tip = (seat.top_z - seat.floor_z + 0.003) if seat is not None and seat.kind == POCKET else 0.004
                 if seat is not None and seat.kind == POCKET:
@@ -2720,6 +2781,13 @@ class Teacher:
                 yield from self.lift(0.08)
                 continue
             wrong = self.touch_mismatch(name, want)
+            if self._oe_now == name:
+                # held on edge across its thickness: the kit touch table is for flat holds (an M16 on edge reads like
+                # an M12 flat). Keep it; any orientation counts in the tray, lowered by its on-edge grasp height
+                self.trace.events.append(f"{self.step}: {name} held on edge ({self.r.gap() * 1000:.1f} mm): carry it")
+                wrong = None
+                self._held_onedge = name
+                self._held_onedge_h = float(self.r.site_live()[0][2]) - self.s.table_z
             if wrong is not None and getattr(self, "_lean_top", None) == name and \
                     abs(self.r.gap() - g.diameter) < 0.003:
                 # lean_topdown: the pads hold the leaning shank askew, the reading is a little under its diameter
@@ -2818,6 +2886,28 @@ class Teacher:
                 if depth < 2:                          # fresh attempts for the other part
                     yield from self.do_goal(_replace(goal, part=sub), want=want, depth=depth + 1)
                 return
+            if self.cfg.soft_final_depth > 0 and g.shape == "washer" and getattr(self, "_soft_gap", None) is not None \
+                    and getattr(self, "_soft_close", None) is not None:
+                # soft_final_depth: the catch and the touch / hold checks ran at the calibrated soft close; now hold
+                # the ring across its diameter for the lift and the carry
+                if self.cfg.soft_final_centre and not self._centred and not self.inhand_reliable:
+                    yield from self.centre_squeeze(name, self.preshape(g.width), 1, 90.0)
+                gap0 = float(self.r.gap())
+                # open first: the 8 mm pinch lifts the ring ~7 mm up the pads; relaxing from there leaves it loose
+                # near the pad tips. Cracked open just past its width (a wide snap flicks it off a pad), it drops flat
+                # between the pads, and the re-close takes it across the diameter at table height
+                yield from self.gripper(self.r.grip_for_gap(g.width + self.cfg.soft_final_open), max_steps=16)
+                self._soft_gap = max(0.0, g.width - self.cfg.soft_final_depth)
+                self._soft_close = self.r.grip_for_gap(self._soft_gap)
+                yield from self.gripper(0.0, max_steps=20)
+                yield from self.hold(2, 0.0)
+                self.trace.events.append(f"{self.step}: {name} re-gripped across the diameter "
+                                         f"({1000 * gap0:.1f} -> {1000 * float(self.r.gap()):.1f} mm)")
+                if not self.grasped(name):
+                    self.trace.events.append(f"{self.step}: {name} lost when the pads re-gripped: grasp again")
+                    yield from self.gripper(self.preshape(g.width), max_steps=16)
+                    yield from self.lift(0.08)
+                    continue
             self.held, self.T_sp = None, None
             self.measure_hold(name)                    # grasp frame from the estimate right after the re-look
             self._set_phase(f"lift:{name}")
