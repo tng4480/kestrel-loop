@@ -152,6 +152,31 @@ def contact_excess(q0: np.ndarray, q_live: np.ndarray, dq_prev: np.ndarray) -> f
 # Servo time constants (s) of the engine's arm joints, kv / kp (rc_engine/embodiment.py ARM_KP, ARM_KV): an error the
 # servo has stored against a contact closes at about error / tau once the contact lets go.
 SERVO_TAU = np.array([237.0 / 2000.0, 232.0 / 2000.0, 105.0 / 2000.0, 13.0 / 500.0, 11.0 / 500.0, 10.0 / 500.0])
+# The engine's servo setpoint filter (rc_engine/tasks/tabletop.py _drive): each 5 ms substep the setpoint moves
+# PHYSICS_DT / SERVOJ_LOOKAHEAD = 0.05 of the way to the step's target, 10 substeps per 50 ms step. The policy knows
+# every target it sent, so it can carry the filter state exactly (`servo_filter_step`).
+SERVO_DECAY = (1.0 - 0.005 / 0.1) ** 10
+# Counters of the servo-model guard (#137), reset by the caller per repetition (eval diagnostics only).
+HARDEN = {"acted": 0, "backoff": 0, "scaled": 0}
+
+
+def servo_filter_step(q_filt: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """The engine's servo setpoint after one 50 ms step toward the joint target `target`."""
+    target = np.asarray(target, float)
+    return target + (np.asarray(q_filt, float) - target) * SERVO_DECAY
+
+
+def servo_speed(q_live: np.ndarray, q_filt: np.ndarray, dq: np.ndarray) -> float:
+    """Flange speed (m/s) the servo drives during the next step: joint rates = the step's velocity feed-forward
+    dq / 50 ms plus the setpoint error (q_filt - q_live) / tau, through the flange Jacobian at the live pose. Unlike
+    `snap_speed` it needs no lag allowance: the setpoint filter already holds the normal lag, so a contact-held error
+    shows up in full (#137: s1_053_yaw s6200, tr098 s1987001, tr121 s2702 stopped at 0.60-0.61 m/s with this at
+    0.6-1.1 m/s while snap_speed read 0-0.26 under its 2.2-step allowance)."""
+    q_live = np.asarray(q_live, float)
+    pts, axes = chain(q_live)
+    J = point_jacobians(pts, axes)[6]
+    return float(np.linalg.norm(J @ (np.asarray(dq, float) / CONTROL_DT
+                                      + (np.asarray(q_filt, float) - q_live) / SERVO_TAU)))
 
 
 def snap_speed(q0: np.ndarray, q_live: np.ndarray, dq_prev: np.ndarray) -> float:
@@ -172,7 +197,8 @@ def govern(q0: np.ndarray, dq: np.ndarray, vmax: float = 0.50, box_margin: float
            joint_margin_deg: float = 2.0, step_max: np.ndarray | float | None = None,
            near_band: float = 0.03, vmax_near: float = 0.12, q_live: np.ndarray | None = None,
            dq_prev: np.ndarray | None = None, snap_tol: float = 0.08, snap_v: float = 0.30,
-           stop_v: float = 0.55) -> np.ndarray:
+           stop_v: float = 0.55, q_filt: np.ndarray | None = None, servo_vmax: float = 0.65,
+           servo_floor: float = 0.0) -> np.ndarray:
     """The safe version of the joint step dq from the commanded target q0 (see the module docstring).
     `step_max`: per-joint step bound to respect after the barrier projection (common scale).
     Within `near_band` of the margin the flange speed cap falls linearly to `vmax_near`: the live arm trails the
@@ -189,10 +215,16 @@ def govern(q0: np.ndarray, dq: np.ndarray, vmax: float = 0.50, box_margin: float
     the stored error's `snap_speed` is over `snap_v` (big joints: a gripped tilted M24 pressed into a contact,
     v4_01_tray_bolt_m24x70 s800 wide profile, J2-J4 0.05-0.08 rad behind, 0.63-0.70 m/s on release under a
     0.15 m/s command), and the speed cap is lowered to `stop_v` - the snap speed left after the step, so command
-    and snap together stay under the engine's 0.6 m/s."""
+    and snap together stay under the engine's 0.6 m/s.
+    `q_filt` (the engine's servo setpoint, `servo_filter_step` over every target sent) with `q_live`: the servo-model
+    guard (#137). If the setpoint error alone would drive the flange over `servo_vmax` (`servo_speed` with no step),
+    the command steps halfway back toward the live pose; otherwise the step is scaled so that `servo_speed` stays
+    under `servo_vmax`, though never under `servo_floor` m/s of commanded flange speed (a slow press into a contact
+    keeps moving). None = off (the behaviour before #137)."""
     q0 = np.asarray(q0, float)
     dq = np.nan_to_num(np.asarray(dq, float))
     jm = math.radians(joint_margin_deg)
+    servo_check = False
     if q_live is not None:
         q_live = np.asarray(q_live, float)
         if violation(q_live, 0.5 * box_margin, 0.5 * jm) is not None:
@@ -200,6 +232,12 @@ def govern(q0: np.ndarray, dq: np.ndarray, vmax: float = 0.50, box_margin: float
         elif dq_prev is not None and ((snap_tol > 0 and contact_excess(q0, q_live, dq_prev) > snap_tol)
                                       or (snap_v > 0 and snap_speed(q0, q_live, dq_prev) > snap_v)):
             dq = 0.5 * (q_live - q0)
+        elif q_filt is not None and servo_vmax > 0 and servo_speed(q_live, q_filt, np.zeros(6)) > servo_vmax:
+            dq = 0.5 * (q_live - q0)
+            HARDEN["acted"] += 1
+            HARDEN["backoff"] += 1
+        else:
+            servo_check = q_filt is not None and servo_vmax > 0
     dq = _joint_guard(q0, _barrier(q0, _joint_guard(q0, dq, jm), box_margin), jm)
     if step_max is not None:
         k = float(np.max(np.abs(dq) / np.asarray(step_max, float)))
@@ -222,6 +260,24 @@ def govern(q0: np.ndarray, dq: np.ndarray, vmax: float = 0.50, box_margin: float
         v = flange_speed(q0, dq)
         if v > vmax:
             dq = dq * (vmax / v)
+    if servo_check:
+        # largest a in [0, 1] with |a A + B| <= servo_vmax (A: feed-forward of the step, B: setpoint error term);
+        # |B| <= servo_vmax here (else the back-off above), so a >= 0 exists
+        pts, axes = chain(q_live)
+        J = point_jacobians(pts, axes)[6]
+        A = J @ (dq / CONTROL_DT)
+        B = J @ ((np.asarray(q_filt, float) - q_live) / SERVO_TAU)
+        if float(np.linalg.norm(A + B)) > servo_vmax:
+            aa, ab, bb = float(A @ A), float(A @ B), float(B @ B)
+            disc = ab * ab - aa * (bb - servo_vmax * servo_vmax)
+            a = max(0.0, min(1.0, (-ab + math.sqrt(max(disc, 0.0))) / aa)) if aa > 1e-12 else 1.0
+            if servo_floor > 0:
+                vs = flange_speed(q0, dq)
+                if vs > 1e-9:
+                    a = max(a, min(1.0, servo_floor / vs))
+            dq = dq * a
+            HARDEN["acted"] += 1
+            HARDEN["scaled"] += 1
     return dq
 
 

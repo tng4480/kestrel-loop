@@ -153,6 +153,7 @@ class Estimator:
         self._last_wrist = None
         self._size_votes: dict[str, str] = {}
         self._edge_axis: dict[str, tuple[np.ndarray, np.ndarray]] = {}   # on-edge nut -> (fitted axis, xy) (#74)
+        self._expect: dict[str, np.ndarray] = {}   # pushed nut -> xy (obs frame) where the teacher expects it (#121)
         self._open_claim = None   # part -> kit the last wrist measurement favoured (resize needs two)
         self.followup: tuple[str, int] | None = None
         self.followup_steps = 8
@@ -161,6 +162,15 @@ class Estimator:
 
     # ----------------------------------------------------------------- public
     def hint(self, event: str, part: str, step: int) -> None:
+        if event.startswith("expect:"):
+            # the teacher's predicted landing spot of a pushed nut (#121): the next wrist look at this part matches
+            # near that spot, as a flat nut, instead of near its stale on-edge track
+            try:
+                x, y = (float(v) for v in event[7:].split(","))
+                self._expect[part] = np.array([x, y], float)
+            except ValueError:
+                pass
+            return
         self.pending.append((event, part, step))
         if event == "grasped":
             self.held = part
@@ -172,6 +182,7 @@ class Estimator:
         if new_episode:
             self._size_votes = {}
             self._edge_axis = {}
+            self._expect = {}
             self._open_claim = None
             self._full(obs, step, first=True)
         elif self.pending:
@@ -767,6 +778,16 @@ class Estimator:
             self.log.append({"step": step, "kind": "relook_error", "part": name, "error": repr(exc)})
             return False
         cur = self.state.parts[name]
+        radius = 0.08
+        exp = self._expect.pop(name, None)
+        if exp is not None and cur.shape == "nut":
+            # #121: look for the pushed nut where the teacher predicts it landed, lying flat (the track itself still
+            # stands on edge at the pre-push spot); a tighter radius so a neighbour is not taken for it
+            xy = exp + self._base_world()[:2]
+            cur = replace(cur, pos=np.array([xy[0], xy[1], self.state.table_z + 0.5 * cur.kit.thickness]),
+                          R=self._rot("nut", np.array([0.0, 0.0, 1.0]), 0.0), pose_class=FS.FLAT)
+            self._edge_axis.pop(name, None)
+            radius = 0.06
         kit, cls = cur.kit, cur.cls()
         self._last_wrist = (img, cam)
         # plane height of keypoints 0, 1, 2 for this pose class (world z, table top = 0)
@@ -803,7 +824,7 @@ class Estimator:
             s = (zs[k] - o[2]) / v[2]
             return o + s * v if s > 0 else None
 
-        best, bd = None, 0.08
+        best, bd = None, radius
         for d in dets:
             if d.kind != cur.shape:
                 continue
@@ -818,7 +839,8 @@ class Estimator:
             if dist - (0.01 if same else 0.0) < bd:
                 best, bd = (d, pts, anchor), dist
         if best is None:
-            self.log.append({"step": step, "kind": "relook_nomatch", "part": name, "n_dets": len(dets)})
+            self.log.append({"step": step, "kind": "relook_nomatch", "part": name, "n_dets": len(dets),
+                             **({"expected": [round(float(v), 4) for v in exp]} if exp is not None else {})})
             return False
         d, pts, anchor = best
         pos, R = cur.pos.copy(), cur.R.copy()
