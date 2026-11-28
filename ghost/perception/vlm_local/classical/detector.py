@@ -990,6 +990,258 @@ def _pose_and_axes_from_keypoints(
     return pos, axis, axis, 0.0, "lying"
 
 
+
+# ---------------------------------------------------------------------------
+# Learned part-state head (statehead.py), behind RC_STATEHEAD (sub9-build: default 1)
+# ---------------------------------------------------------------------------
+# Per detection crop: bolt head / tip points, part centre, nut axis direction, pose class, kit. Fused per cluster in
+# reconstruct_parts (class: confidence-weighted log-probability vote across views; points: centre-vote
+# triangulation with a 6 mm cut; the bolt axis is trusted only if head-to-tip matches the kit within 20 %), and
+# bolts that sit on a stronger bolt's axis are dropped. The classical estimate stays whenever the head is unsure.
+
+SH_CLS_MIN = float(os.environ.get("RC_STATEHEAD_CLS_MIN", "0.7"))
+SH_KIT_MIN = float(os.environ.get("RC_STATEHEAD_KIT_MIN", "0.6"))
+SH_CUT_M = float(os.environ.get("RC_STATEHEAD_CUT_M", "0.006"))
+SH_LEN_TOL = float(os.environ.get("RC_STATEHEAD_LEN_TOL", "0.2"))
+SH_STATS: dict[str, float] = {}     # eval telemetry only (calls, crops, ms, decisions); never read by the policy
+
+
+def _sh_count(key: str, v: float = 1.0) -> None:
+    SH_STATS[key] = SH_STATS.get(key, 0.0) + v
+
+
+def _sh_on() -> bool:
+    return os.environ.get("RC_STATEHEAD", "1").strip() == "1"
+
+
+def _statehead_annotate(out: dict[str, list[Detection2D]], imgs_rgb: dict[str, Any], class_names: list[str]) -> None:
+    """Attach `det.sh` (statehead prediction) to every part detection; with RC_STATEHEAD_KIT=1 also re-label the size
+    when the head is confident about another kit of the same kind and gives the detector's kit little mass."""
+    from . import statehead as SH
+    head = SH.get()
+    if head is None:
+        return
+    items, refs = [], []
+    for v, dets in out.items():
+        im = imgs_rgb.get(v)
+        if not isinstance(im, np.ndarray):
+            continue
+        for d in dets:
+            if d.kind in ("bolt", "nut", "washer"):
+                items.append((v, np.ascontiguousarray(im[..., :3]), d.xyxy))
+                refs.append(d)
+    if not items:
+        return
+    import time as _time
+    t0 = _time.perf_counter()
+    preds = head.predict(items)
+    dt = 1000.0 * (_time.perf_counter() - t0)
+    _sh_count("calls")
+    _sh_count("crops", len(items))
+    _sh_count("ms", dt)
+    SH_STATS["ms_max"] = max(SH_STATS.get("ms_max", 0.0), dt)
+    kit_on = os.environ.get("RC_STATEHEAD_KIT", "0").strip() == "1"
+    for d, p in zip(refs, preds):
+        d.sh = p
+        if not kit_on or p["kit"] == d.class_name or canonical_kind(p["kit"]) != d.kind:
+            continue
+        cur = SH.KITS.index(d.class_name) if d.class_name in SH.KITS else -1
+        if float(p["kit_p"].max()) >= SH_KIT_MIN and (cur < 0 or float(p["kit_p"][cur]) < 0.15) \
+                and p["kit"] in class_names:
+            d.sh_orig_class = d.class_name
+            _sh_count("kit_relabel")
+            d.class_name = p["kit"]
+            d.class_id = class_names.index(p["kit"])
+
+
+def _sh_vote(dets: list[Detection2D], key: str) -> np.ndarray | None:
+    lps = [float(d.conf) * np.log(np.asarray(d.sh[key], float) + 1e-4) for d in dets]
+    if not lps:
+        return None
+    lp = np.sum(lps, 0)
+    lp = lp - lp.max()
+    p = np.exp(lp)
+    return p / p.sum()
+
+
+def _statehead_kit_disagrees(cls_name: str, kind: str, cmap: dict[str, Detection2D]) -> str | None:
+    from . import statehead as SH
+    dets = [d for d in cmap.values() if getattr(d, "sh", None) is not None]
+    if not dets or kind not in ("bolt", "nut", "washer"):
+        return None
+    P = _sh_vote(dets, "kit_p")
+    k = int(np.argmax(P))
+    kit = SH.KITS[k]
+    if kit != cls_name and canonical_kind(kit) == kind and float(P[k]) >= 0.85:
+        return kit
+    return None
+
+
+def _sh_rays(dets: list[Detection2D], cams: dict[str, Any], key: str, kidx: int) -> list:
+    rays = []
+    for d in dets:
+        cam = cams.get(d.view)
+        if cam is None:
+            continue
+        u, v = (float(x) for x in d.sh[key])
+        if not (-0.5 <= u <= cam.width + 0.5 and -0.5 <= v <= cam.height + 0.5):
+            continue
+        o, r = cam.unproject_ray(u, v)
+        w = float(d.conf) * (0.25 + float(d.sh["kconf"][kidx])) * (2.5 if d.view == "wrist" else 1.0)
+        rays.append((np.asarray(o, float), np.asarray(r, float), w))
+    return rays
+
+
+def _sh_plane_point(dets: list[Detection2D], cams: dict[str, Any], key: str, kidx: int, z: float):
+    """Weighted mean of the views' rays for one keypoint cut with the plane at height z (world, table = 0)."""
+    acc, wsum = np.zeros(3), 0.0
+    for o, r, w in _sh_rays(dets, cams, key, kidx):
+        if abs(float(r[2])) < 1e-3:
+            continue
+        t = (z - float(o[2])) / float(r[2])
+        if t <= 0:
+            continue
+        acc += w * (o + t * r)
+        wsum += w
+    return acc / wsum if wsum > 0 else None
+
+
+def _statehead_bolt(cls_name: str, dims: dict, cmap: dict[str, Detection2D], cams: dict[str, Any],
+                    pos: np.ndarray, axis: np.ndarray, pose_hint: str):
+    """(pos, axis tip->head, pose_hint, info) from the head, or None to keep the classical estimate."""
+    from . import statehead as SH
+    dets = [d for d in cmap.values() if getattr(d, "sh", None) is not None]
+    if not dets:
+        return None
+    P = _sh_vote(dets, "bolt_p")
+    ci = int(np.argmax(P))
+    cls = SH.BOLT_CLS[ci] if float(P[ci]) >= SH_CLS_MIN else None
+    L, hh = float(dims.get("length", 0.05)), float(dims.get("head_height", 0.01))
+    hx, tx = float(dims.get("head_local_x", 0.5 * L)), float(dims.get("tip_x", -0.5 * (L + hh)))
+    head, nh = SH.fuse_point(_sh_rays(dets, cams, "head", 0), SH_CUT_M)
+    tip, nt = SH.fuse_point(_sh_rays(dets, cams, "tip", 1), SH_CUT_M)
+    info = {"cls": cls, "p": round(float(P[ci]), 3), "nh": nh, "nt": nt, "axis_ok": False}
+    new_pos, new_axis = None, None
+    if head is not None and tip is not None:
+        vec = head - tip
+        n = float(np.linalg.norm(vec))
+        if abs(n - (hx - tx)) <= SH_LEN_TOL * (hx - tx) and -0.03 <= float(head[2]) <= 0.30:
+            new_axis = vec / n
+            new_pos = 0.5 * (head + tip) - 0.5 * (hx + tx) * new_axis
+            info["axis_ok"] = True
+    if cls is None and new_axis is None:
+        return None
+    if cls is None:                                  # axis trusted, class unsure: classify the fused axis
+        az = float(new_axis[2])
+        cls = "lying" if abs(az) < math.sin(math.radians(20)) else (
+            "standing" if az < -math.cos(math.radians(10)) else ("head_up" if az > 0 else "leaning"))
+        info["cls_from_axis"] = cls
+    if cls == "head_up":
+        # a bolt seated in its bore (or in the hand): the teacher's verify / done logic is built on the classical
+        # reading of seated bolts; reporting them as tilted makes it re-grasp a seated bolt (A/B smoke, jl1_f5)
+        return None
+    p, a = (new_pos, new_axis) if new_axis is not None else (np.asarray(pos, float).copy(), np.asarray(axis, float))
+    if cls == "standing":
+        if new_axis is not None:
+            xy = (0.5 * (head + tip))[:2]
+        elif tip is not None:
+            xy = tip[:2]
+        elif head is not None:
+            xy = head[:2]
+        else:                                        # one view each: cast on the heights a standing bolt implies
+            q = _sh_plane_point(dets, cams, "tip", 1, hx - tx + 0.5 * hh)
+            if q is None:
+                q = _sh_plane_point(dets, cams, "head", 0, 0.5 * hh)
+            xy = q[:2] if q is not None else p[:2]
+            info["plane"] = q is not None
+        z_rest = hx + 0.5 * hh                       # on its head on the table; a fused axis may show it raised
+        p = np.array([xy[0], xy[1], float(p[2]) if new_axis is not None and float(p[2]) > z_rest + 0.03 else z_rest])
+        a = np.array([0.0, 0.0, -1.0])
+        return p, a, "standing", info
+    if cls == "lying":
+        h2 = np.array([a[0], a[1], 0.0])
+        if float(np.linalg.norm(h2)) < 0.3:          # the axis says vertical, the class says lying: no axis to use
+            return (np.asarray(pos, float), np.asarray(axis, float), "lying", info) if pose_hint == "lying" else None
+        a = h2 / float(np.linalg.norm(h2))
+        if new_axis is None and pose_hint != "lying":
+            return None                              # a classical vertical / leaning read with no fused axis: keep it
+        rz = 0.5 * float(dims.get("across_flats", 0.024))
+        if abs(float(p[2]) - rz) < 0.03:
+            p = np.array([p[0], p[1], rz])
+        return p, a, "lying", info
+    # leaning (head down) or head_up: tilted
+    if new_axis is None and abs(float(np.asarray(axis)[2])) > math.cos(math.radians(10)) and cls == "leaning":
+        # classical says vertical; keep its position, mark tilted so the Estimator's lean model can place it
+        return np.asarray(pos, float), np.asarray(axis, float), "leaning", info
+    return p, a, "leaning", info
+
+
+def _statehead_nut(cls_name: str, dims: dict, cmap: dict[str, Detection2D], cams: dict[str, Any],
+                   pos: np.ndarray, axis: np.ndarray, yaw: float, pose_hint: str):
+    from . import statehead as SH
+    dets = [d for d in cmap.values() if getattr(d, "sh", None) is not None]
+    if not dets:
+        return None
+    P = _sh_vote(dets, "flat_p")
+    ci = int(np.argmax(P))
+    if float(P[ci]) < SH_CLS_MIN or SH.FLAT_CLS[ci] == "tilted":
+        return None
+    cls = SH.FLAT_CLS[ci]
+    af, th = float(dims.get("across_flats", 0.046)), float(dims.get("thickness", 0.0256))
+    p = np.asarray(pos, float).copy()
+    info = {"cls": cls, "p": round(float(P[ci]), 3)}
+    if cls == "flat":
+        if pose_hint == "on_edge" and float(p[2]) < 0.055:
+            p[2] = 0.5 * th
+        return p, np.array([0.0, 0.0, 1.0]), yaw, "lying", info
+    planes = []
+    for d in dets:
+        cam = cams.get(d.view)
+        if cam is None:
+            continue
+        o, r0 = cam.unproject_ray(*(float(x) for x in d.sh["ctr"]))
+        _, r1 = cam.unproject_ray(*(float(x) for x in d.sh["ax"]))
+        n = np.cross(np.asarray(r0, float), np.asarray(r1, float))
+        if float(np.linalg.norm(n)) > 1e-4:
+            planes.append((n / float(np.linalg.norm(n)), float(d.conf)))
+    ax = SH.axis_from_lines(planes)
+    if ax is not None and float(np.linalg.norm(ax[:2])) > 0.5:
+        a = np.array([ax[0], ax[1], 0.0]) / float(np.linalg.norm(ax[:2]))
+        info["axis"] = "lines"
+    elif pose_hint == "on_edge":
+        a = np.asarray(axis, float)
+    else:
+        a = np.array([math.cos(yaw), math.sin(yaw), 0.0])
+        info["axis"] = "fallback"
+    if float(p[2]) < 0.055:
+        p[2] = 0.5 * af
+    return p, a, math.atan2(float(a[1]), float(a[0])), "on_edge", info
+
+
+def _statehead_drop_axis_ghosts(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop a bolt whose centre sits on a stronger bolt's axis segment (within 1.2 x the shank radius): the same bolt's
+    head or shank read as a second part."""
+    bolts = [p for p in parts if p["kind"] == "bolt"]
+    drop = set()
+    for i, b in enumerate(bolts):
+        for j, s in enumerate(bolts):
+            if i == j or id(s) in drop or float(s["confidence"]) <= float(b["confidence"]):
+                continue
+            if not s.get("sh_axis_ok"):
+                continue
+            d = _part_dims(s["class_name"], "bolt")
+            a = -np.asarray(s["axis_head_to_tip"], float)
+            o = np.asarray(s["position"], float)
+            q = np.asarray(b["position"], float) - o
+            t = float(q @ a)
+            if float(d.get("tip_x", -0.03)) - 0.01 <= t <= float(d.get("head_local_x", 0.025)) + 0.01 and \
+                    float(np.linalg.norm(q - t * a)) < 0.6 * float(d.get("across_flats", 0.024)):
+                drop.add(id(b))
+                _sh_count("ghost_drop")
+                break
+    return [p for p in parts if id(p) not in drop]
+
+
 def reconstruct_parts(
     part_dets_by_view: dict[str, list[Detection2D]],
     cams: dict[str, Any],
@@ -1188,6 +1440,39 @@ def reconstruct_parts(
         if kind == "nut":
             axis_t2h, yaw, pose_hint = _estimate_nut_pose_and_yaw(cls_name, pos, cmap, cams, imgs_rgb, fyaw)
             axis_h2t = axis_t2h
+        sh_info = None
+        if _sh_on() and kind in ("bolt", "nut"):
+            c_keep = {"c_pos": [float(v) for v in pos], "c_axis_t2h": [float(v) for v in axis_t2h],
+                      "c_axis_h2t": [float(v) for v in axis_h2t], "c_yaw": float(yaw), "c_pose": pose_hint}
+            try:
+                if kind == "bolt":
+                    r_sh = _statehead_bolt(cls_name, dims, cmap, cams, pos, axis_t2h, pose_hint)
+                    if r_sh is not None:
+                        _sh_count(f"bolt_{pose_hint}->{r_sh[2]}")
+                        pos, axis_t2h, pose_hint, sh_info = r_sh
+                        sh_info.update(c_keep)
+                        axis_t2h = np.asarray(axis_t2h, float) / max(1e-9, float(np.linalg.norm(axis_t2h)))
+                        axis_h2t = -axis_t2h
+                        yaw = wrap_angle(math.atan2(float(axis_t2h[1]), float(axis_t2h[0]))) \
+                            if math.hypot(float(axis_t2h[0]), float(axis_t2h[1])) > 1e-5 else 0.0
+                else:
+                    r_sh = _statehead_nut(cls_name, dims, cmap, cams, pos, axis_t2h, yaw, pose_hint)
+                    if r_sh is not None:
+                        _sh_count(f"nut_{pose_hint}->{r_sh[3]}")
+                        pos, axis_t2h, yaw, pose_hint, sh_info = r_sh
+                        axis_h2t = axis_t2h
+            except Exception as exc:  # noqa: BLE001  the classical estimate stays
+                sh_info = {"error": repr(exc)}
+                _sh_count("error")
+            try:
+                kit_d = _statehead_kit_disagrees(cls_name, kind, cmap)
+                if kit_d is not None:
+                    # the head is sure this cluster is another size of the same kind: a split cluster (two cameras
+                    # sized one part differently) or a misread; let the twin with the right size win the dedups
+                    sh_info = dict(sh_info or {}, kit_disagree=kit_d)
+                    _sh_count("kit_disagree")
+            except Exception:  # noqa: BLE001
+                pass
 
         if not (0.25 <= float(pos[0]) <= 1.20 and -0.52 + _cell.LAYOUT_SHIFT[1] <= float(pos[1]) <= 0.50 and -0.04 <= float(pos[2]) <= 0.30):
             continue
@@ -1212,6 +1497,8 @@ def reconstruct_parts(
         max_conf = float(np.max([d.conf for d in cmap.values()]))
         multi_bonus = 0.06 if len(cmap) >= 2 else -0.05
         conf = float(np.clip(0.65 * max_conf + 0.35 * mean_conf + multi_bonus, 0.05, 0.99))
+        if sh_info and sh_info.get("kit_disagree"):
+            conf = max(0.05, 0.5 * conf)
 
         parts_raw.append(
             {
@@ -1231,6 +1518,7 @@ def reconstruct_parts(
                 "occluded": len(cmap) == 1,
                 "views": sorted(cmap.keys()),
                 "uv_by_view": uv_by_view,
+                **({"sh": sh_info, "sh_axis_ok": bool(sh_info.get("axis_ok"))} if sh_info else {}),
             }
         )
 
@@ -1242,6 +1530,8 @@ def reconstruct_parts(
         if any(float(np.linalg.norm(cpos - np.asarray(prev["position"], dtype=np.float64))) < 0.020 for prev in deduped):
             continue
         deduped.append(cand)
+    if _sh_on():
+        deduped = _statehead_drop_axis_ghosts(deduped)
     return deduped
 
 
@@ -1414,6 +1704,11 @@ class _YOLOPartDetector:
                     )
                 )
             out[vname] = dets
+        if _sh_on():
+            try:
+                _statehead_annotate(out, imgs_rgb, list(self.class_names))
+            except Exception:  # noqa: BLE001  the classical path stays in charge
+                _sh_count("annotate_error")
         return out
 
 
@@ -1448,6 +1743,14 @@ def warmup_detector() -> bool:
         return False
     dummy = np.full((GEMINI_336_SIZE[1], GEMINI_336_SIZE[0], 3), 90, dtype=np.uint8)
     det.predict_views({"left": dummy, "right": dummy, "wrist": dummy})
+    if _sh_on():                                  # first CUDA call of the state head costs ~0.35 s: pay it at load
+        try:
+            from . import statehead as SH
+            h = SH.get()
+            if h is not None:
+                h.predict([("left", dummy, (300.0, 150.0, 340.0, 190.0))] * 4)
+        except Exception:  # noqa: BLE001
+            pass
     return True
 
 
@@ -1529,6 +1832,7 @@ def estimate_scene_from_detector(obs: dict[str, Any]) -> dict[str, Any] | None:
                 "occluded": bool(p.get("occluded", False)),
                 "views": list(p.get("views", [])),
                 "uv_by_view": dict(p.get("uv_by_view") or {}),
+                **({"sh": p["sh"]} if p.get("sh") else {}),
             }
         )
 
