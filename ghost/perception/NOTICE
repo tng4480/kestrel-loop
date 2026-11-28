@@ -1,0 +1,26 @@
+Copyright 2026 w3joe
+
+Licensed under the Apache License, Version 2.0 (see LICENSE), except where a file says otherwise.
+
+Third-party code
+----------------
+* rc_sdk/ and scripts/ (selftest.py, make_example_weights.py, sample_obs/): copied unchanged from the Reality Check
+  contest starter (`starter/` of the participant bundle). They are not used by the judged image, which ships its own rc_sdk.
+* vlm_local/ and serve.py: written for this project (no vendored third-party source).
+
+The model weights are NOT in this repository. They are in the Hugging Face repo w3joe/rc-qwen-visionik-policy, which holds
+Qwen3-VL-8B-Instruct (Qwen Team, Alibaba Cloud; Apache License 2.0), unmodified; see that repo's LICENSE, NOTICE.md and qwen3_vl_8b/LICENSE.
+
+Learned part detector (vlm_local/classical/detector.py, selfcal.py)
+-------------------------------------------------------------------
+* Weights: perception/detector.pt in the Hugging Face repo (revision db74a34e8138eff3b8f03c1494fb26fb73f8965a or later),
+  a YOLO11s-pose model fine-tuned from Ultralytics' yolo11s-pose.pt on simulator renders of the two PUBLIC tasks only.
+  Ultralytics YOLO code and pretrained weights are licensed under AGPL-3.0; the fine-tuned detector is a derivative and
+  is distributed under AGPL-3.0. It is loaded with the `ultralytics` package already present in the judged image.
+
+GHOST copy (izhangfly, 28 Nov 2026)
+-----------------------------------
+Copy of w3joe/rc-qwen-visionik-policy branch v3-cell (cf1a6fb), Apache-2.0. Our changes: `classical/cell.py` is
+config-driven (built-in "pack" profile for the contestant-pack engine, "real" for the real-arm cell, or a JSON file
+via RC_CELL / $RC_WEIGHTS_DIR/perception/cell.json), the goal camera follows the cell, and hybrid perception
+(classical cameras + fixture, detector identity and size). Detector weights (AGPL-3.0) are not in git.
