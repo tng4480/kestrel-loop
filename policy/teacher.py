@@ -38,6 +38,7 @@ DEBUG = os.environ.get("RC_TEACHER_DEBUG") == "1"
 # last state); past EP_HOLD_S the policy only holds still, so the episode can never run out of /act budget.
 EP_LEAN_S = float(os.environ.get("RC_TEACHER_LEAN_S", "35"))
 EP_HOLD_S = float(os.environ.get("RC_TEACHER_HOLD_S", "50"))
+GOAL_VIEWS = os.environ.get("RC_GOAL_VIEWS", "1") == "1"     # ghost/goal_views.py cross-check (on since sub6; RC_GOAL_VIEWS=0 turns it off)
 
 
 def weights_dir() -> Path:
@@ -85,6 +86,24 @@ class TeacherPolicy(Policy):
         self.plan_notes = notes
         if goals:                       # keep the first non-empty plan for the whole episode
             self._goals, self._ordered = goals, ordered
+
+    def _goal_views(self, obs: dict[str, Any]) -> None:
+        """RC_GOAL_VIEWS=1: cross-check the step-0 goals (part identity, size, decoys) against the goal views
+        (ghost/goal_views.py). Rewrites the estimator's state, so later looks keep the result."""
+        est = getattr(self._perception, "_EST", None)
+        if est is None or getattr(est, "state", None) is None:
+            return
+        try:
+            from ghost import goal_views
+            gv = goal_views.apply(obs, est)
+        except Exception:  # noqa: BLE001  the planner's goals stand
+            self.errors += 1
+            if DEBUG:
+                traceback.print_exc()
+            return
+        if gv is not None:
+            self.state = est._out(est.state)
+            self.plan_notes = [f"goal_views: {n}" for n in gv.get("notes", [])]
 
     # ------------------------------------------------------------ act
     @staticmethod
@@ -149,6 +168,8 @@ class TeacherPolicy(Policy):
         try:
             if not (self.lean and self.state is not None):
                 self.state = self._perception.estimate(obs, self.state)
+            if GOAL_VIEWS and step == 0 and self.state is not None:
+                self._goal_views(obs)
             if self.state is not None and not getattr(self.state, "goals", None):
                 if self._goals is None:
                     self._plan(obs)

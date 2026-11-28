@@ -134,6 +134,9 @@ class TeacherConfig:
     rim_wide_cam: float = 0.006
     through_top_from_seat: bool = True    # sub4-build: on. bolt through a washer over a hole: the washer's top from the seat (block
                                           # top + thickness), not its camera z (a table-height z -> no insert pose)
+    lying_rest_tilt: bool = True    # camera sources: a lying bolt rests tilted head-up on its wider head (M16 4.6,
+                                    # M24 4.9, M30 4.6 deg), not level at the head's radius: aim and fix the hand
+                                    # frame on that pose (off: level axis, the hand frame is ~4.7 deg off; #69)
     lean_deg: float = 33.0      # camera sources: a 'standing' bolt next to a block face leans this far on it
     lean_face_reach: float = 0.045  # ... centre at most this far out from the face
     plan_soft_s: float = 0.6    # orient_part search: keep the best pose found once past this (s, per call)
@@ -505,9 +508,14 @@ class Teacher:
                     and name in self._lying_ax:
                 # aimed-at estimate was upright (flicker): a top-down lying grasp holds the axis along the pads
                 pp = np.array([pp[0], pp[1], self.s.table_z + sp.kit.lying_radius])
+                if self.cfg.lying_rest_tilt:
+                    pp, Rw = self.lying_rest_pose(sp.kit, pp, self._lying_ax[name])
                 tp = Rs.T @ (pp - ps)
                 tp[1] = float(mid(self.r.gap())) if mid is not None else 0.0
-                tR = frame(x=Rs.T @ self._lying_ax[name], z=np.array([0.0, 0.0, 1.0]))
+                if self.cfg.lying_rest_tilt:
+                    tR = Rs.T @ Rw
+                else:
+                    tR = frame(x=Rs.T @ self._lying_ax[name], z=np.array([0.0, 0.0, 1.0]))
                 self.trace.events.append(f"{self.step}: {name} hand frame from the lying axis (estimate upright)")
             if sp.shape == "bolt":
                 a = tR[:, 0].copy()
@@ -835,6 +843,8 @@ class Teacher:
                 if float(np.linalg.norm(pos[:2] - before[:2])) < 0.01:   # estimate still at the pre-push spot
                     pos = np.array([pred[0], pred[1], pos[2]])
             if rest is not None and abs(float(pos[2]) - rest) < 0.03 and float(pos[2]) < self.s.table_z + 0.06:
+                if self.cfg.lying_rest_tilt and cls == "lying" and ps.shape == "bolt":
+                    return self.lying_rest_pose(ps.kit, pos, ps.R[:, 0])
                 return np.array([pos[0], pos[1], rest]), ps.R
             if cls == "standing" and ps.shape == "bolt" and self.cfg.lean_deg > 0:
                 nrm = self._lean_face(ps)
@@ -843,6 +853,19 @@ class Teacher:
                     a = -math.cos(th) * UP + math.sin(th) * nrm
                     return ps.pos, frame(x=a, y=np.cross(UP, nrm))
         return ps.pos, ps.R
+
+    def lying_rest_pose(self, kit, p: np.ndarray, axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Resting pose of a lying bolt at the estimate's xy and horizontal heading: the shank end and the head's
+        bearing edge both touch the table, so the axis rises toward the head by atan((af/2 - d/2) / length) and the
+        body origin sits at d/2 cos + |tip_x| sin above the table. Truth (practice engine, settled): M16 4.56 deg /
+        10.29 mm, M24 4.88 / 15.51, M30 4.57 / 19.60; this model: 4.57 / 10.36, 4.90 / 15.57, 4.57 / 19.68."""
+        a = np.array([float(axis[0]), float(axis[1]), 0.0])
+        n = float(np.linalg.norm(a))
+        a = a / n if n > 1e-9 else np.array([1.0, 0.0, 0.0])
+        th = math.atan2(0.5 * (kit.across_flats - kit.diameter), kit.length)
+        ax = math.cos(th) * a + math.sin(th) * UP
+        z = self.s.table_z + 0.5 * kit.diameter * math.cos(th) - kit.tip_x * math.sin(th)
+        return np.array([float(p[0]), float(p[1]), z]), frame(x=ax, y=np.cross(UP, a))
 
     def _wrist_margin(self, R_target: np.ndarray, p_target: np.ndarray | None = None) -> float:
         """Room (rad) the last wrist joint keeps to its nearest limit after turning the site to R_target in place
@@ -908,6 +931,8 @@ class Teacher:
                 ax = lax.get(name, np.array([1.0, 0.0, 0.0]))
                 p = np.array([p[0], p[1], self.s.table_z + g.lying_radius])
                 R = frame(x=ax, z=UP)
+                if cfg.lying_rest_tilt and not self.inhand_reliable:
+                    p, R = self.lying_rest_pose(g, p, ax)
                 a = ax.copy()
             else:
                 a /= np.linalg.norm(a)
