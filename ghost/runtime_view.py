@@ -5,7 +5,7 @@ What the skills may read here (the privileged half, part poses, goals and seats,
     target()            commanded joint target, tracked from HOME_Q plus every delta this policy emitted (the
                         engine adds deltas to the target, not to joint_pos; docs/api.md)
     live_q()            measured joint_pos
-    site_pose()         palm (gripperframe) pose from proprio ee_pos / ee_quat (wxyz)
+    site_pose()         palm (gripperframe) pose: FK of proprio joint_pos (ee_pos / ee_quat only without joints)
     gripper_obs()       proprio gripper reading (measured opening, 1 = open)
     pad_frame()         (pad inner gap, pad-centre reach along site z) from the reading
     grip_for_gap(gap)   command that opens the pads to `gap` (free motion)
@@ -122,6 +122,16 @@ class RuntimeView:
         return jv if jv.size == 6 and np.all(np.isfinite(jv)) else np.zeros(6)
 
     def site_pose(self) -> tuple[np.ndarray, np.ndarray]:
+        """Palm (gripperframe site) pose. FK of the measured joints first: the real runner's native ee_pos / ee_quat
+        use a different palm frame (docs/api.md, 'Request'), while joint_pos means the same everywhere. In the sim the
+        two agree to 1e-15 m. proprio ee_* only when joint_pos is missing or malformed."""
+        jp = self.proprio.get("joint_pos")
+        try:
+            jq = np.asarray(jp, float).reshape(-1) if jp is not None else None
+        except (TypeError, ValueError):
+            jq = None
+        if jq is not None and jq.size == 6 and np.all(np.isfinite(jq)):
+            return fk_pose(jq)
         p, q = self.proprio.get("ee_pos"), self.proprio.get("ee_quat")
         try:
             p, q = np.asarray(p, float).reshape(3), np.asarray(q, float).reshape(4)
