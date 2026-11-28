@@ -1,4 +1,4 @@
-# Vendored from rc/oracle/fastener_safety.py by tools/build_teacher_submission.py. Do not edit here.
+# Vendored from rc/oracle/fastener_safety.py by tools/build_teacher_submission.py --sync. Do not edit here.
 """Safety governor for the UR12e safety box of the real-arm engine (contestants/SAFETY.md; pure NumPy, judge-safe).
 
 The engine checks every 5 ms physics substep, in practice and in judged runs, and ends the repetition as an

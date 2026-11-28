@@ -1,4 +1,4 @@
-# Vendored from rc/oracle/fastener_teacher.py by tools/build_teacher_submission.py. Do not edit here.
+# Vendored from rc/oracle/fastener_teacher.py by tools/build_teacher_submission.py --sync. Do not edit here.
 """Privileged-state teacher for the fastener tasks (work item B).
 
 A scripted expert that reads the true part, seat and fixture poses from the in-process engine every step and
@@ -94,6 +94,18 @@ class TeacherConfig:
     align_steps_pocket: int = 20
     flat_align_steps: int = 10        # washer over a hole: servo steps at the release height
     verify_steps: int = 6       # camera sources: wrist above the seat after a release, hint("verify"), wait
+    # seatcheck_v1 (camera sources, default off): the VERIFY look also asks perception for its learned seated /
+    # near-miss / empty verdict on the wrist view (hint "verify_sc"; state.extra["seat_filled"][seat]). p_seated above
+    # seatcheck_accept = placed, no re-attempt; below seatcheck_retry = not placed, whatever the estimate says
+    seatcheck: bool = True  # sub11b: on (#172);
+    seatcheck_accept: float = 0.9
+    seatcheck_retry: float = 0.03   # PR #104 had 0.1: false rejects at p 0.06-0.09 on sub10
+    # seatcheck_through=False: no verdict on a seat that a bolt-through-washer goal uses (the washer over the bore and
+    # the bolt through it): that layout was held out of seatcheck_v1's training families and reads as empty
+    seatcheck_through: bool = False
+    # seatcheck_mouth=False: a washer over a bore that it barely covers (outer diameter <= bore + both chamfers + 4 mm,
+    # e.g. M20 over the M16 bore) looks like the open bore when seated: its 'not seated' verdicts are ignored
+    seatcheck_mouth: bool = False
     tilted_to_hole: str = "side"    # a leaning bolt going to a hole: "push" it over first (then the lying head
                                     # grasp), or "side" (side grasp, turned head-up in the air)
     push_nut_depth: float = 0.004   # on-edge nut: pad tips this far below its top edge while pushing
@@ -192,6 +204,10 @@ class TeacherConfig:
     lean_face_reach: float = 0.045  # ... centre at most this far out from the face
     plan_soft_s: float = 0.6    # orient_part search: keep the best pose found once past this (s, per call)
     plan_hard_s: float = 2.0    # ... and stop searching past this, found or not
+    plan_step_s: float = 0.0    # all orient_part searches of ONE control step (one /act) share this much wall clock
+                                # (several calls in one step each had their own plan_hard_s: 3.8-4.2 s single /act
+                                # calls on the official runner); 0 = per-call bounds only (the previous behaviour)
+    plan_min_s: float = 0.25    # ... but every call still gets this much, so it can find a checked pose
     # End-game release (regression hunt sub2 -> sub4): a part still in the hand when the episode's step budget runs
     # out scores 0 (not at rest), while the same part let go on the rim of its seat earns its doneness point. When the
     # next insertion retry could not finish before the budget, let go where it is instead.
@@ -294,6 +310,26 @@ class TeacherConfig:
     search_learn: bool = True   # ... that last part (off: search only; the offset can include a hand-frame error)
     staged_release: bool = False    # washers and nuts under 20 mm: crack the pads open, rise 1 cm, then open fully
     staged_crack: float = 0.003     # ... pad gap over the part width for the first opening (m)
+    # washer forms on a camera source (issue #155; all off = the code path is unchanged)
+    wob_tip_look: bool = False  # washer onto a standing bolt, camera: an empty-hand wrist look at the standing bolt
+                                # before the washer pick (with the washer held it hides the tip); the placement aims at
+                                # that look's axis while later estimates stay within wob_look_keep of it, and skips the
+                                # in-hand look over the tip
+    wob_look_keep: float = 0.012
+    wob_press: bool = True      # sub11b: on (#169); washer onto a standing bolt: after the release, the pads (closed to the shank + 6 mm)
+                                # straddle the shank and press the washer down to the bearing face (PR #84 port: a washer
+                                # let go tilted binds part-way down the shank). A rep ends 6 steps after its goals are
+                                # met, so this only acts when the washer did NOT reach the face
+    wob_low_release: bool = False   # washer onto a standing bolt, camera: aim the descent lower by the washer's in-hand
+                                    # height bias (census 28 Nov: the held washer sits 7-10 mm above the in-hand model, so
+                                    # it was let go 10-15 mm above the bearing face and landed cocked on the head); a
+                                    # washer that bottoms out early stalls and is let go there (the stall rule)
+    wob_low_dz_thin: float = 0.006
+    wob_low_dz_thick: float = 0.008
+    wob_skip_inhand_look: bool = True   # sub11b: on (#169); washer onto a standing bolt, camera: no wrist look at the bolt with the washer
+                                        # held over it (the washer hides the tip; that look can move the aim by cm)
+    wob_settle_steps: int = 12      # ... with the in-hand look skipped (this flag or wob_tip_look): hold still this many
+                                    # steps over the tip instead (the held washer stops swinging), then settle the joints
     press_seat: bool = False    # after a bolt is let go in its bore: closed pads press its head press_depth down
     press_depth: float = 0.0015
     verify_seat: bool = True    # sub7-build: on. an insertion that never dropped in is not 'placed' on the hand's estimate alone: the
@@ -364,6 +400,7 @@ class Teacher:
         self.force_flat: set[str] = set()     # nuts read on edge after pushes that should have laid them flat
         self._touch_edge: dict[str, int] = {}  # touch_onedge pushes per part
         self._edge_abort: dict[str, int] = {}  # onedge_abort: aborted flat grasps per part
+        self._base_look: dict[str, np.ndarray] = {}   # wob_tip_look: standing-bolt axis xy from the empty-hand look
         self._grasp_abort: str | None = None   # part whose grasp _grasp_at aborted at the hover (onedge_abort)
         self._held_onedge: str | None = None   # onedge_tray_keep: the held nut is on edge between the pads
         self._held_onedge_h: float | None = None   # ... site height above the table when it was grasped
@@ -827,26 +864,44 @@ class Teacher:
                     if ok and self._box_ok(q):
                         return Rp, Rs
             return cands[0][1], cands[0][2]
-        best, best_cost = None, 1e9
         w = np.array([1.0, 1.0, 1.0, 0.4, 0.4, 0.2])
         q_cur = self.q
         seeds = [q_cur, q_cur + np.array([0, 0, 0, 0, 0, math.pi]), q_cur + np.array([0, 0, 0, 0, 0, -math.pi])]
         # wall-clock bound: this runs inside one /act call (up to 4 s seen on a laptop). Past plan_soft_s keep the
-        # best found so far; past plan_hard_s stop searching whatever was found.
+        # best found so far; past plan_hard_s stop searching whatever was found. With plan_step_s, the searches of
+        # one control step share one budget, and the clock is also checked between IK seeds of a candidate.
         t0 = time.perf_counter()
+        soft_s, hard_s = self.cfg.plan_soft_s, self.cfg.plan_hard_s
+        if self.cfg.plan_step_s > 0:
+            if getattr(self, "_orient_step", None) != self.step:
+                self._orient_step, self._orient_spent = self.step, 0.0
+            left = max(self.cfg.plan_min_s, self.cfg.plan_step_s - self._orient_spent)
+            hard_s = min(hard_s, left)
+            soft_s = min(soft_s, hard_s)
+        try:
+            return self._orient_search(cands, seeds, w, q_cur, p_part, check_down, t0, soft_s, hard_s)
+        finally:
+            if self.cfg.plan_step_s > 0:
+                self._orient_spent += time.perf_counter() - t0
+
+    def _orient_search(self, cands, seeds, w, q_cur, p_part, check_down, t0, soft_s, hard_s):
+        best, best_cost = None, 1e9
         out_of_time = False
+        inner = self.cfg.plan_step_s > 0
         for limit, window in ((0.35, cands[:12]), (2.0, cands[12:]), (9.0, cands)):
             for zc, Rp, Rs in window:
                 if zc > cands[0][0] + limit:
                     break
                 el = time.perf_counter() - t0
-                if (best is not None and el > self.cfg.plan_soft_s) or el > self.cfg.plan_hard_s:
+                if (best is not None and el > soft_s) or el > hard_s:
                     out_of_time = True
                     self.trace.events.append(f"{self.step}: orient search stopped at {el:.2f} s "
                                              f"({'kept best' if best is not None else 'nothing found'})")
                     break
                 ps, _ = self.site_for_part(p_part, Rp)
                 for sd in seeds:
+                    if inner and sd is not seeds[0] and time.perf_counter() - t0 > hard_s:
+                        break
                     q, ok = self.arm.solve(sd, ps, Rs, iters=150)
                     if not ok:
                         continue
@@ -1935,9 +1990,67 @@ class Teacher:
         tip = b.point(bk.tip_x)
         c = np.array([under[0], under[1], float(under[2]) + 0.5 * g.thickness + 0.002])
         pre_z = float(tip[2]) + 0.5 * g.thickness + 0.015
-        yield from self._place_flat(name, c, pre_z=pre_z, release_up=0.05, base=base,
-                                    track_xy=lambda: self.s.parts[base].point(bk.tip_x)[:2] * 0.5
-                                    + self.s.parts[base].point(bk.under_head_x)[:2] * 0.5)
+        if self.cfg.wob_low_release and not self.inhand_reliable:
+            c[2] -= self.cfg.wob_low_dz_thin if g.thickness < 0.004 else self.cfg.wob_low_dz_thick
+
+        def axis_xy():
+            bb = self.s.parts[base]
+            xy = bb.point(bk.tip_x)[:2] * 0.5 + bb.point(bk.under_head_x)[:2] * 0.5
+            seen = self._base_look.get(base) if self.cfg.wob_tip_look else None
+            if seen is not None and float(np.linalg.norm(seen - xy)) < self.cfg.wob_look_keep:
+                return seen.copy()
+            return xy
+        yield from self._place_flat(name, c, pre_z=pre_z, release_up=0.05, base=base, track_xy=axis_xy)
+        if self.cfg.wob_press and not self.inhand_reliable:
+            yield from self.press_washer_down(name, base, axis_xy())
+
+    def look_at_base(self, base: str) -> Iterator[Action]:
+        """`wob_tip_look`: before picking the washer, a close wrist look at the standing bolt with an empty hand; the
+        teacher keeps that axis xy for the placement (a later tripod refresh may move the estimate again)."""
+        if base not in self.s.parts or self.inhand_reliable or base in self._base_look:
+            return
+        b = self.s.parts[base]
+        if b.shape != "bolt" or b.cls() != "standing":
+            return
+        yield from self.relook(base, force=True)
+        b = self.s.parts.get(base)
+        if b is not None and b.cls() == "standing":
+            k = b.kit
+            self._base_look[base] = 0.5 * (b.point(k.under_head_x)[:2] + b.point(k.tip_x)[:2])
+            self.trace.events.append(f"{self.step}: {base} empty-hand look: axis "
+                                     f"{np.round(self._base_look[base], 4).tolist()}")
+
+
+    def press_washer_down(self, name: str, base: str, xy: np.ndarray) -> Iterator[Action]:
+        """`wob_press`: pads closed to the shank + 6 mm (they straddle it, their tips over the washer's ring), down
+        from above the tip until the tips reach the seated washer's top face (or stall on a washer bound higher up
+        the shank, pushing it down), then back up. Heights from the kit (head on the table)."""
+        if name not in self.s.parts or base not in self.s.parts:
+            return
+        cfg = self.cfg
+        kw, kb = self.s.parts[name].kit, self.s.parts[base].kit
+        gap = kb.diameter + 0.006
+        if gap > kw.outer_diameter - 0.004:
+            return
+        uz = self.s.table_z + kb.head_height
+        tz = uz + kb.length
+        _p, R = self.site_cmd()
+        Rs = self._topdown_R(R[:, 1])
+        g = self.r.grip_for_gap(gap)
+        self._set_phase(f"press:{name}")
+        above = self._site_for_pad_tip(xy, Rs, gap, tz + 0.012)
+        yield from self.move((above + np.array([0, 0, 0.02]), Rs), cfg.v_near, grip=g, tol_p=0.003, tol_r=0.03,
+                             max_steps=60)
+        yield from self.move((above, Rs), cfg.v_near, grip=g, tol_p=0.0015, tol_r=0.02, max_steps=40)
+        yield from self.gripper(g, max_steps=10)
+        low = self._site_for_pad_tip(xy, Rs, gap, uz + kw.thickness - 0.001)
+        yield from self.move((low, Rs), cfg.v_fine, grip=g, tol_p=0.001, tol_r=0.02, max_steps=90)
+        yield from self.hold(4, g)
+        lag = float(self.r.site_live()[0][2]) - float(low[2])
+        self.trace.events.append(f"{self.step}: {name} pressed down the shank (live {1000 * lag:.1f} mm above)")
+        p_now, R_now = self.site_cmd()
+        yield from self.move((np.array([p_now[0], p_now[1], max(float(p_now[2]), float(above[2])) + 0.03]), R_now),
+                             cfg.v_near, grip=g, tol_p=0.004, tol_r=0.05, max_steps=60)
 
     def _place_flat(self, name: str, c: np.ndarray, pre_z: float | None = None, release_up: float = 0.06,
                     track_xy: Callable[[], np.ndarray] | None = None, base: str = "") -> Iterator[Action]:
@@ -1955,7 +2068,16 @@ class Teacher:
                              tol_r=0.01, settle=0.01, max_steps=60)
         self._xy_corr = np.zeros(3)
         xy = (lambda: track_xy()) if track_xy is not None else (lambda: c[:2])
-        if base and not self.inhand_reliable:     # the base part has had no close look yet: look at it now
+        skip_look = base and not self.inhand_reliable and (self.cfg.wob_skip_inhand_look or (
+            self.cfg.wob_tip_look and base in self._base_look))
+        if skip_look and self.cfg.wob_settle_steps:
+            # the held washer stops swinging before the descent (the in-hand look's hold, without its look)
+            yield from self.hold(self.cfg.wob_settle_steps, 0.0)
+            pre = np.array([*xy(), pre[2]])
+            yield from self.move(lambda: self.site_for_part(pre, Rp), self.cfg.v_near, grip=0.0, tol_p=0.0015,
+                                 tol_r=0.01, settle=0.01, max_steps=40)
+        if base and not self.inhand_reliable and not skip_look:
+            # the base part has had no close look yet: look at it now
             self.src.hint(Hint.HOVER, base, self.step)
             yield from self.hold(12, 0.0)
             pre = np.array([*xy(), pre[2]])
@@ -2258,7 +2380,7 @@ class Teacher:
         Rs = self._topdown_R(R[:, 1])
         above = np.array([seat.xy[0], seat.xy[1], seat.top_z + 0.22])
         yield from self.move((above, Rs), self.cfg.v_fast, tol_p=0.01, tol_r=0.05, max_steps=60)
-        self.src.hint(Hint.VERIFY, name, self.step)
+        self.src.hint("verify_sc" if self.cfg.seatcheck else Hint.VERIFY, name, self.step)
         yield from self.hold(self.cfg.verify_steps)
 
     def trust_own_placement(self, goal) -> bool:
@@ -2458,12 +2580,16 @@ class Teacher:
                 self.trace.events.append(f"{self.step}: {name} left for the later goals ({self._ep_left()} steps left)")
                 return
             self.trace.attempts[name] = attempt + 1
-            if self.seat_ok(goal):
+            sc = self._seatcheck(goal)
+            if sc:
+                self.trace.events.append(f"{self.step}: {name} placed (seatcheck)")
+                return
+            if sc is None and self.seat_ok(goal):
                 return
             if getattr(self, "_gave_up", {}).get(name) == getattr(self, "_round", 0):
                 self.trace.events.append(f"{self.step}: {name} laid down {self._laydowns.get(name, 0)} times, other goals first")
                 return
-            if self.trust_own_placement(goal):
+            if sc is None and self.trust_own_placement(goal):
                 self.trace.events.append(f"{self.step}: {name} placed (own estimate; perception stale)")
                 return
             self._xy_corr = np.zeros(3)
@@ -2525,6 +2651,8 @@ class Teacher:
                     yield from self.push_over_nut(name)
                     continue
             else:
+                if seat is None and goal.on and self.cfg.wob_tip_look:
+                    yield from self.look_at_base(goal.on)
                 if seat is None or seat.kind == HOLE:
                     self._centre_plan = (self.cfg.centre_washer, 90.0)
                 yield from self.pick_washer(name)
@@ -2718,7 +2846,8 @@ class Teacher:
                 yield from self.verify_look(name, seat)
                 if self.cfg.verify_seat:
                     yield from self._verify_seat(goal, name, seat)
-            if self.seat_ok(goal):
+            sc = self._seatcheck(goal)
+            if sc or (sc is None and self.seat_ok(goal)):
                 return
 
     def _place(self, goal, name: str, g, seat) -> Iterator[Action]:
@@ -2741,6 +2870,9 @@ class Teacher:
         part = self.alias.get(goal.part, goal.part) if hasattr(self, "alias") else goal.part
         g2 = goal if part == goal.part else type(goal)(**{**goal.__dict__, "part": part})
         try:
+            sc = self._seatcheck(g2)
+            if sc is not None:
+                return sc
             return self.seat_ok(g2) or self.trust_own_placement(g2)
         except (KeyError, ValueError):
             return False
@@ -2753,6 +2885,44 @@ class Teacher:
                 (getattr(self.s, "extra", None) or {}).get("order_cue") == "weak":
             return False
         return True
+
+    def _seatcheck(self, goal) -> bool | None:
+        """seatcheck_v1 verdict on this goal's seat from a look made after the part's last release: True (seated),
+        False (empty / near-miss: not placed) or None (no fresh verdict, flag off, or unsure)."""
+        if not self.cfg.seatcheck or self.inhand_reliable or not goal.seat or goal.part not in self.placed:
+            return None
+        if not self.cfg.seatcheck_through and any(g.seat == goal.seat and g.on for g in getattr(self.s, "goals", ())):
+            return None
+        e = (self.s.extra or {}).get("seat_filled", {}).get(goal.seat)
+        if not e or e.get("part") != goal.part or int(e.get("step", -1)) < self.placed[goal.part][0]:
+            return None
+        p = float(e["p"][0])
+        seen = self.__dict__.setdefault("_sc_logged", set())
+        if (goal.seat, int(e["step"])) not in seen:    # one trace line per verdict
+            seen.add((goal.seat, int(e["step"])))
+            what = ("says seated" if p > self.cfg.seatcheck_accept else
+                    "says not seated" if p < self.cfg.seatcheck_retry else "unsure")
+            self.trace.events.append(f"{self.step}: {goal.part} seatcheck {what} (p {p:.2f}, look at {e['step']})")
+        if p > self.cfg.seatcheck_accept:
+            return True
+        if p < self.cfg.seatcheck_retry:
+            if goal.part in getattr(self, "_misread", ()):
+                return None     # verify_seat: a grasp where a look put it off its seat found nothing (physical evidence)
+            if not self.cfg.seatcheck_mouth and Teacher._sc_mouth_washer(self, goal):
+                return None
+            return False
+        return None
+
+    def _sc_mouth_washer(self, goal) -> bool:
+        """seatcheck_mouth: the goal is a washer over a bore whose mouth (bore + chamfers) it barely covers."""
+        try:
+            k = self.s.parts[goal.part].kit
+            seat = self.s.seats[goal.seat]
+        except (AttributeError, KeyError, TypeError):
+            return False
+        if k.shape != "washer" or seat.kind != HOLE or not seat.diameter:
+            return False
+        return float(k.outer_diameter) <= float(seat.diameter) + 2.0 * float(seat.chamfer) + 0.004
 
     def order_goals(self) -> list:
         goals = list(self.s.goals)
@@ -2841,6 +3011,8 @@ class Teacher:
         goal through trust_own_placement's own fresh-look rule."""
         if not getattr(self, "_insert_stalled", {}).get(name) or name not in self.placed:
             return
+        if self._seatcheck(goal):
+            return          # seatcheck: the learned verdict on the look just made says seated (no re-detect, no re-open)
         step = self.placed[name][0]
         cur = self.s.parts.get(name)
         if self.seat_ok(goal) or (self._seat_seen_filled(goal, seat, step)

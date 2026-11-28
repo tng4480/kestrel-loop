@@ -1,4 +1,4 @@
-# Vendored from rc/oracle/fastener_geom.py by tools/build_teacher_submission.py. Do not edit here.
+# Vendored from rc/oracle/fastener_geom.py by tools/build_teacher_submission.py --sync. Do not edit here.
 """Pure-NumPy constants and rotation helpers shared by the teacher's runtime modules (judge-safe).
 
 Frame constants depend on the cell (the engine the policy runs in), chosen like perception's cell profile:

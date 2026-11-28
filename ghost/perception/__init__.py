@@ -1,4 +1,4 @@
-# Vendored from rc/perception/fastener_source.py by tools/build_teacher_submission.py. Do not edit here.
+# Vendored from rc/perception/fastener_source.py by tools/build_teacher_submission.py --sync. Do not edit here.
 """Cameras -> FastenerState for the teacher line (vendored into submission/teacher/ghost/perception).
 
     est = Estimator()                      # loads the hybrid perception (classical cameras + fixture, YOLO-pose parts)
@@ -140,6 +140,32 @@ def _decode(img) -> np.ndarray | None:
     return np.asarray(Image.open(io.BytesIO(base64.b64decode(img))).convert("RGB"))
 
 
+_SC: Any = None
+
+
+def _seatcheck_module():
+    try:
+        from . import seatcheck as SCM  # type: ignore  # judge time: vendored rc/seatcheck/model.py
+    except ImportError:
+        from rc.seatcheck import model as SCM  # dev / sim
+    return SCM
+
+
+def _seatchecker():
+    """seatcheck_v1 model, loaded once from $RC_WEIGHTS_DIR/perception/seatcheck.pt (None when absent)."""
+    global _SC
+    if _SC is None:
+        _SC = False
+        try:
+            path = Path(os.environ.get("RC_SEATCHECK_PATH") or Path(os.environ.get("RC_WEIGHTS_DIR") or "/weights")
+                        / "perception" / "seatcheck.pt")
+            if path.is_file():
+                _SC = _seatcheck_module().SeatChecker.load(path)
+        except Exception:  # noqa: BLE001
+            _SC = False
+    return _SC or None
+
+
 class Estimator:
     def __init__(self, refresh: int = 60, match_radius: float = 0.07):
         self.FS, self.PL, self.V, self.D = _imports()
@@ -197,10 +223,12 @@ class Estimator:
                 # second look a few steps into the descent: the arm has re-aimed on the first correction, so the
                 # part sits nearer the image centre and larger in it
                 self.followup = (part, step + self.followup_steps)
-            elif ev == "verify":
+            elif ev in ("verify", "verify_sc"):
                 self._full(obs, step, first=False)              # re-classify (a seated bolt now stands in its hole)
                 if part in self.state.parts and part != self.held:
                     self._wrist_relook(obs, step, part)
+                if ev == "verify_sc":                           # teacher flag `seatcheck`: the learned verdict too
+                    self._seatcheck(obs, step, part)
             elif ev == "released":
                 self.last_full = -10**9          # tripods again next update: the part's pose class may have changed
                 before = set(self.state.parts)
@@ -226,6 +254,41 @@ class Estimator:
         if self.state is not None and self.state.step != step:
             self.state = replace(self.state, step=step)
         return self._out(self.state)
+
+    def _seatcheck(self, obs: dict, step: int, part: str) -> None:
+        """seatcheck_v1: classify the wrist view around `part`'s goal seat as seated / near-miss / empty (learned,
+        rc/seatcheck) and record it as state.extra["seat_filled"][seat] = {"p": [p_seated, p_near, p_empty], "step",
+        "part"}. Silent no-op without the weights ($RC_WEIGHTS_DIR/perception/seatcheck.pt) or the seat in view."""
+        sc = _seatchecker()
+        st = self.state
+        if sc is None or st is None:
+            return
+        goal = next((g for g in st.goals if g.part == part and g.seat in st.seats), None)
+        img = _decode((obs.get("images") or {}).get("wrist"))
+        if goal is None or img is None:
+            return
+        seat = st.seats[goal.seat]
+        shape = st.parts[part].shape if part in st.parts else ""
+        try:
+            SCM = _seatcheck_module()
+            kind = SCM.seat_kind(seat.kind, shape, True)
+            if kind not in sc.meta.get("kinds_trained", SCM.KINDS):
+                return                                  # e.g. tray: not a kind this model was trained to judge
+            h, w = img.shape[:2]
+            cam = self.D.make_wrist_camera(proprio=obs.get("proprio") or {}, width=w, height=h)
+            z = seat.floor_z if seat.kind == "tray" else seat.top_z
+            p = sc.check(img, cam, np.array([seat.xy[0], seat.xy[1], z], float), kind)
+        except Exception as exc:  # noqa: BLE001  never let the verifier break the episode
+            self.log.append({"step": step, "kind": "seatcheck_error", "part": part, "error": repr(exc)})
+            return
+        if p is None:
+            self.log.append({"step": step, "kind": "seatcheck_out_of_view", "part": part, "seat": goal.seat})
+            return
+        filled = dict((st.extra or {}).get("seat_filled", {}))
+        filled[goal.seat] = {"p": [round(float(x), 4) for x in p], "step": int(step), "part": part}
+        self.state = replace(st, extra={**(st.extra or {}), "seat_filled": filled})
+        self.log.append({"step": step, "kind": "seatcheck", "part": part, "seat": goal.seat, "kind_seat": kind,
+                         "p": filled[goal.seat]["p"]})
 
     def _out(self, st):
         """The state the teacher reads is in the OBSERVATION frame (the engine's robot-base frame on the real cell,
@@ -1012,7 +1075,11 @@ class CellPerceptionSource:
             return st
         parts = {m.get(k, k): replace(v, name=m.get(k, k)) for k, v in st.parts.items()}
         goals = [replace(g, part=m.get(g.part, g.part), on=m.get(g.on, g.on) if g.on else g.on) for g in st.goals]
-        return replace(st, parts=parts, goals=goals)
+        extra = st.extra
+        if extra and extra.get("seat_filled"):          # seatcheck verdicts name the part too
+            extra = {**extra, "seat_filled": {k: {**v, "part": m.get(v.get("part"), v.get("part"))}
+                                              for k, v in extra["seat_filled"].items()}}
+        return replace(st, parts=parts, goals=goals, extra=extra)
 
     def observe(self, step: int):
         if step == self._step and self._state is not None:

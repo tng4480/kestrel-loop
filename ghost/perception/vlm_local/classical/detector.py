@@ -1761,6 +1761,25 @@ CAMERA_OVERRIDE: dict[str, Any] | None = None
 FIXTURE_OVERRIDE: dict[str, Any] | None = None
 
 
+_PRED_MEMO: tuple[Any, dict[str, list[Detection2D]]] | None = None
+
+
+def _images_key(obs: dict[str, Any]) -> tuple | None:
+    raw = obs.get("images") if isinstance(obs.get("images"), dict) else {}
+    vals = tuple(raw.get(k) for k in ("left", "right", "wrist"))
+    if not all(isinstance(v, str) for v in vals):
+        return None
+    return (str(obs.get("episode_id") or ""), obs.get("step"), tuple((len(v), hash(v)) for v in vals))
+
+
+def remember_predictions(obs: dict[str, Any], dets: dict[str, list[Detection2D]]) -> None:
+    """Keep one request's batched (left, right, wrist) detections so detect_scene() on the same request reuses
+    them (the step-0 wrist fixture hint runs that batch first)."""
+    global _PRED_MEMO
+    key = _images_key(obs)
+    _PRED_MEMO = (key, dets) if key is not None else None
+
+
 def detect_scene(obs: dict[str, Any]) -> dict[str, Any] | None:
     """Run YOLO-pose on `obs['images']` (`left`, `right`, `wrist`) and reconstruct 3D parts + seats."""
     from .vision import _decode_image
@@ -1780,7 +1799,11 @@ def detect_scene(obs: dict[str, Any]) -> dict[str, Any] | None:
     cams = build_nominal_cameras(obs, imgs_rgb)
     if CAMERA_OVERRIDE:
         cams.update({k: v for k, v in CAMERA_OVERRIDE.items() if k in ("left", "right")})
-    dets_2d = det.predict_views(imgs_rgb)
+    memo, key = _PRED_MEMO, _images_key(obs)
+    if memo is not None and key is not None and memo[0] == key:
+        dets_2d = memo[1]
+    else:
+        dets_2d = det.predict_views(imgs_rgb)
     return reconstruct_scene_3d(dets_2d, cams, imgs_rgb, det.fixture_kpt_seats, det.fixture_seat_spec)
 
 

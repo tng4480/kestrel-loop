@@ -1,4 +1,4 @@
-# Vendored from rc/planner/fastener_planner.py by tools/build_teacher_submission.py. Do not edit here.
+# Vendored from rc/planner/fastener_planner.py by tools/build_teacher_submission.py --sync. Do not edit here.
 """Instruction -> ordered goals for the fastener tasks. Pure Python + NumPy, no engine, safe to vendor into a submission.
 
     goals = plan(instruction, parts, seats)

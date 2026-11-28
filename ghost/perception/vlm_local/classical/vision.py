@@ -29,6 +29,10 @@ from PIL import Image
 
 from . import cell as _cell
 
+
+def _flag(name: str, default: str) -> bool:
+    return os.environ.get(name, default) != "0"
+
 # ==============================================================================
 # Public Geometry & Nominal Camera Constants (from public participant engine)
 # ==============================================================================
@@ -393,6 +397,10 @@ def _ur12e_capsules(proprio: dict[str, Any] | None) -> list[tuple[np.ndarray, np
         return []
     q = proprio.get("joint_pos")
     capsules: list[tuple[np.ndarray, np.ndarray, float]] = []
+    # joint_pos / ee_pos are in the robot-base frame; the cameras are in the world frame (base at BASE_WORLD, z 0.187
+    # on the real cell). RC_CAPSULE_WORLD=1 puts them in the world frame (default 0: the old base-frame capsules, 187 mm low on the
+    # real cell; changes the tripod calibration, so it is not behaviour-identical).
+    base = np.asarray(_cell.BASE_WORLD, float) if _flag("RC_CAPSULE_WORLD", "0") else np.zeros(3)
 
     if q is not None and len(q) == 6:
         q = [float(x) for x in q]
@@ -402,9 +410,9 @@ def _ur12e_capsules(proprio: dict[str, Any] | None) -> list[tuple[np.ndarray, np
             R_new = R @ _quat_to_mat(dq) @ _rot_z(angle)
             return p_new, R_new
 
-        p0 = np.zeros(3)
+        p0 = base.copy()
         R0 = _quat_to_mat((0.0, 0.0, 0.0, 1.0))  # base_link_inertia
-        capsules.append((np.array([0.0, 0.0, 0.0]), np.array([0.0, 0.0, 0.22]), 0.105))
+        capsules.append((base + np.array([0.0, 0.0, 0.0]), base + np.array([0.0, 0.0, 0.22]), 0.105))
 
         p1, R1 = step(p0, R0, (0.0, 0.0, 0.1807), (1.0, 0.0, 0.0, 0.0), q[0])
         p2, R2 = step(p1, R1, (0.0, 0.0, 0.0), (0.707107, 0.707107, 0.0, 0.0), q[1])
@@ -425,7 +433,7 @@ def _ur12e_capsules(proprio: dict[str, Any] | None) -> list[tuple[np.ndarray, np
 
     # Gripper & wrist camera bracket from ee_pos, ee_quat, gripper
     if "ee_pos" in proprio and "ee_quat" in proprio:
-        p_ee = np.asarray(proprio["ee_pos"], float)
+        p_ee = np.asarray(proprio["ee_pos"], float) + base
         R_ee = _quat_to_mat(proprio["ee_quat"])
         # tool0 frame
         p_t_ee = np.array([0.0, 0.0, GRIPPER_SPACER_M + BASE_MOUNT_Z_M + GRIPPERFRAME_POS[2]])
@@ -2110,6 +2118,27 @@ def _assign_roles(
 # Public Entry Point: estimate_scene(obs: dict) -> dict
 # ==============================================================================
 
+# Per-episode tripod calibration (RC_TRIPOD_CACHE): the side cameras are static within an episode, so the step-0
+# calibration (arm at home, fixture unoccluded) is reused by every later refresh instead of re-fitting the cameras
+# while the arm covers the fixture. {episode_id: cameras-only classical result}
+_TRIPOD_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _tripod_cameras(obs: dict[str, Any], fixture_hint: dict[str, Any] | None) -> dict[str, Any]:
+    """The classical result without its part fitting: calibrated side cameras, fixture pose and calibration info.
+    With RC_TRIPOD_CACHE=1 (default 0: not behaviour-identical), computed once per episode (first call, or any step-0 request)."""
+    if not _flag("RC_TRIPOD_CACHE", "0"):
+        return _estimate_scene_classical(obs, fixture_hint=fixture_hint, cameras_only=True)
+    ep = str(obs.get("episode_id") or "")
+    hit = _TRIPOD_CACHE.get(ep)
+    if hit is not None and ep and obs.get("step") not in (0, "0"):
+        return hit
+    res = _estimate_scene_classical(obs, fixture_hint=fixture_hint, cameras_only=True)
+    _TRIPOD_CACHE.clear()
+    _TRIPOD_CACHE[ep] = res
+    return res
+
+
 def estimate_scene(obs: dict[str, Any]) -> dict[str, Any]:
     """Estimate 3D poses of tabletop parts and fixture seats from a wire observation.
 
@@ -2117,31 +2146,42 @@ def estimate_scene(obs: dict[str, Any]) -> dict[str, Any]:
     learned YOLO-pose detector is available (`$RC_WEIGHTS_DIR/perception/detector.pt`, `RC_DETECTOR != '0'`), it then
     identifies parts and sizes, triangulating with the classical cameras and placing parts against the classical
     fixture. `RC_HYBRID=0` restores the organiser behaviour (detector geometry when confident).
-    """
-    classical = _estimate_scene_classical(obs, fixture_hint=_wrist_fixture_hint(obs))
-    if isinstance(obs, dict):
-        try:
-            from . import detector as _det
 
-            if _det.detector_enabled() and _det.detector_weights_path().is_file():
-                hybrid = os.environ.get("RC_HYBRID", "1") != "0"
+    Compute: in hybrid mode only the classical cameras and fixture are used, so the classical part fitting (blob
+    segmentation, 3D silhouette search, roles) is skipped (`RC_CLASSICAL_CAMS_ONLY`, default on; it still runs in
+    full whenever the detector path gives no result, exactly as before).
+    """
+    hint = _wrist_fixture_hint(obs)
+    if not isinstance(obs, dict):
+        return _estimate_scene_classical(obs, fixture_hint=hint)
+    classical: dict[str, Any] | None = None
+    try:
+        from . import detector as _det
+
+        if _det.detector_enabled() and _det.detector_weights_path().is_file():
+            hybrid = os.environ.get("RC_HYBRID", "1") != "0"
+            if hybrid and _flag("RC_CLASSICAL_CAMS_ONLY", "1"):
+                cams_res = _tripod_cameras(obs, hint)
+            else:
+                classical = _estimate_scene_classical(obs, fixture_hint=hint)
+                cams_res = classical
+            if hybrid:
+                _det.CAMERA_OVERRIDE = dict(cams_res.get("cameras") or {}) or None
+                _det.FIXTURE_OVERRIDE = {k: cams_res[k] for k in ("seats", "seat_meta", "fixture_position",
+                                                                  "fixture_yaw", "fixture_confidence")}
+            try:
+                det_res = _det.estimate_scene_from_detector(obs)
+            finally:
+                _det.CAMERA_OVERRIDE = None
+                _det.FIXTURE_OVERRIDE = None
+            if det_res is not None:
                 if hybrid:
-                    _det.CAMERA_OVERRIDE = dict(classical.get("cameras") or {}) or None
-                    _det.FIXTURE_OVERRIDE = {k: classical[k] for k in ("seats", "seat_meta", "fixture_position",
-                                                                       "fixture_yaw", "fixture_confidence")}
-                try:
-                    det_res = _det.estimate_scene_from_detector(obs)
-                finally:
-                    _det.CAMERA_OVERRIDE = None
-                    _det.FIXTURE_OVERRIDE = None
-                if det_res is not None:
-                    if hybrid:
-                        det_res["camera_calibration"] = classical.get("camera_calibration", {})
-                        det_res["perception_source"] = "hybrid"
-                    return det_res
-        except Exception:  # noqa: BLE001
-            pass
-    return classical
+                    det_res["camera_calibration"] = cams_res.get("camera_calibration", {})
+                    det_res["perception_source"] = "hybrid"
+                return det_res
+    except Exception:  # noqa: BLE001
+        pass
+    return classical if classical is not None else _estimate_scene_classical(obs, fixture_hint=hint)
 
 
 _HINT_CACHE: dict[str, dict[str, Any]] = {}
@@ -2219,7 +2259,18 @@ def _wrist_fixture_hint(obs: dict[str, Any]) -> dict[str, Any] | None:
         cams = _det.build_nominal_cameras(obs, {"wrist": img})
         if "wrist" not in cams:
             return None
-        fx_dets = [d for d in det.predict_views({"wrist": img}).get("wrist", []) if d.kind == "fixture"]
+        if _flag("RC_STEP0_DET_REUSE", "0"):
+            # RC_STEP0_DET_REUSE=1 (default 0: the wrist detections then come from a batch of 3 instead of a batch of
+            # 1, which is not bit-identical on every CPU): one batched YOLO call on all three views; detect_scene()
+            # on this same request reuses it instead of running YOLO again
+            raw = obs.get("images") or {}
+            views = {"wrist": img, **{k: _decode_image(raw.get(k)) for k in ("left", "right")}}
+            all_dets = det.predict_views(views)
+            _det.remember_predictions(obs, all_dets)
+            wrist_dets = all_dets.get("wrist", [])
+        else:
+            wrist_dets = det.predict_views({"wrist": img}).get("wrist", [])
+        fx_dets = [d for d in wrist_dets if d.kind == "fixture"]
         if not fx_dets:
             return None
         best = max(fx_dets, key=lambda d: d.conf)
@@ -2269,7 +2320,10 @@ def _wrist_fixture_hint(obs: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
 
-def _estimate_scene_classical(obs: dict[str, Any], fixture_hint: dict[str, Any] | None = None) -> dict[str, Any]:
+def _estimate_scene_classical(obs: dict[str, Any], fixture_hint: dict[str, Any] | None = None,
+                              cameras_only: bool = False) -> dict[str, Any]:
+    """The classical pipeline. `cameras_only`: stop after the fixture pose and the side-camera calibration (steps
+    1-3) and return no parts; the hybrid path uses nothing else."""
 
     raw_images = obs.get("images") or {}
     img_left = _decode_image(raw_images.get("left"))
@@ -2352,6 +2406,19 @@ def _estimate_scene_classical(obs: dict[str, Any], fixture_hint: dict[str, Any] 
         rm_w[int(wrist_cam.height * 0.68):, :int(wrist_cam.width * 0.30)] = True
         rm_w[int(wrist_cam.height * 0.68):, int(wrist_cam.width * 0.70):] = True
         rob_masks["wrist"] = rm_w
+
+    if cameras_only:
+        return {
+            "parts": [],
+            "seats": seats,
+            "fixture_yaw": float(fyaw),
+            "fixture_position": [float(fx), float(fy), 0.0],
+            "fixture_confidence": float(fix_conf),
+            "seat_meta": seat_meta,
+            "camera_calibration": cam_cal_info,
+            "cameras": {k: c for k, c in cams.items() if k in ("left", "right")},
+            "perception_source": "classical",
+        }
 
     # 4. Segment foreground part blobs in active views
     blobs_per_view: dict[str, list[Blob2D]] = {}

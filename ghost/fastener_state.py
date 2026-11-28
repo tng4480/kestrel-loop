@@ -1,4 +1,4 @@
-# Vendored from rc/oracle/fastener_state.py by tools/build_teacher_submission.py. Do not edit here.
+# Vendored from rc/oracle/fastener_state.py by tools/build_teacher_submission.py --sync. Do not edit here.
 """The scene state the fastener teacher's skills read: the ONLY input besides proprioception.
 
 Two sources fill it:

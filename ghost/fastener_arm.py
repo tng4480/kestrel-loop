@@ -1,4 +1,4 @@
-# Vendored from rc/oracle/fastener_arm.py by tools/build_teacher_submission.py. Do not edit here.
+# Vendored from rc/oracle/fastener_arm.py by tools/build_teacher_submission.py --sync. Do not edit here.
 """Resolved-rate Cartesian control and DLS IK for the fastener teacher (pure NumPy, judge-safe).
 
 `ArmBase` holds the control law; a subclass supplies `fk(q) -> (p, R)` of the gripperframe site and
