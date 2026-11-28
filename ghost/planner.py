@@ -42,7 +42,8 @@ LARGE = ("larger", "largest", "large", "bigger", "biggest", "big", "longer", "lo
          "wider", "wide")
 MID = ("middle", "medium", "mid")
 ORDER_WORDS = (" then ", "first", " before ", " after ", "followed by", "next,", "finally", "step one", "step 1", "1)",
-               "afterwards", "once ", "when you are done", "lastly", "to start")
+               "afterward", "once ", "when you are done", "lastly", "to start", "subsequently", "begin by",
+               "begin with", "start by", "start with", "to begin")   # not bare "second" / "in order" ("in order to")
 POSE_WORDS = {"standing": "standing", "upright": "standing", "vertical": "standing", "lying": "lying",
               "horizontal": "lying", "fallen": "lying", "leaning": "leaning", "tilted": "leaning", "propped": "leaning"}
 _GOAL_STANDING = re.compile(r"\b(standing|stood|upright|vertical(ly)?|on its head|head[- ]down)\b")
@@ -94,6 +95,9 @@ def _fix_typo(m: re.Match) -> str:
 
 
 _SEATN = r"(?:hole|bore|pocket|hex pocket)"
+_BORE_W = {"20": "m16", "28": "m24", "35": "m30"}            # bore diameters (rc_engine SEATS)
+_HEX_W = {"41": "m24", "51": "m30", "60": "m36"}             # hex pocket across flats
+_WASHER_OD = {"24": "m12", "30": "m16", "37": "m20", "60": "m33"}   # washer outer diameters (no M24/M30/M37/M60 washer)
 
 
 def _normalize(text: str) -> str:
@@ -107,6 +111,15 @@ def _normalize(text: str) -> str:
     t = re.sub(r"[a-z]+", _fix_typo, t)
     for w, d in _NUM_WORDS.items():
         t = re.sub(rf"\b{w}(?=[\s-]*(?:mm|millimet))", d, t)
+    # a seat named by its real width (engine seat table, the same in every pack since 8eda78f): bores 20 / 28 /
+    # 35 mm, hex pockets 41 / 51 / 60 mm across flats ("the 20 mm hole" = bore_m16, as in the public task notes);
+    # a washer by its outer diameter. The two number sets never overlap with the M sizes they map to.
+    t = re.sub(r"\b(20|28|35)\s*-?\s*(?:mm|millimet(?:re|er)s?)((?:\s+(?:wide|diameter|round|vertical))*\s+"
+               r"(?:hole|bore|opening)s?\b)", lambda m: _BORE_W[m.group(1)] + m.group(2), t)
+    t = re.sub(r"\b(41|51|60)\s*-?\s*(?:mm|millimet(?:re|er)s?)((?:\s+(?:wide|across|flats|hex|hexagonal|hex-shaped))*"
+               r"\s+(?:pocket|recess|cavity|slot|socket)s?\b)", lambda m: _HEX_W[m.group(1)] + m.group(2), t)
+    t = re.sub(r"\b(24|30|37|60)\s*-?\s*(?:mm|millimet(?:re|er)s?)((?:\s+(?:wide|diameter|round|flat|outer))*\s+washers?\b)",
+               lambda m: _WASHER_OD[m.group(1)] + m.group(2), t)
     t = re.sub(r"\b(\d{2})\s*-?\s*(?:mm|millimet(?:re|er)s?)\b", r"m\1", t)
     t = re.sub(r"\bm[\s-](\d{2})\b", r"m\1", t)
     t = re.sub(r"\b(m\d{2})\s*x\s*(\d{2,3})\b", r"\1x\2", t)
@@ -117,6 +130,9 @@ def _normalize(text: str) -> str:
                r"hex pocket\1", t)
     t = re.sub(r"\bnut (pocket|recess|cavity|slot)\b", "hex pocket", t)
     t = re.sub(r"\bsecond[- ](?:largest|biggest|smallest)\b", "middle", t)
+    t = re.sub(r"\b(bolt|nut|washer)\s+of\s+(?:the\s+)?(?:middle|medium|intermediate)\s+(?:length|size)\b", r"middle \1", t)
+    t = re.sub(r"\b(bolt|nut|washer)\s+of\s+(?:the\s+)?(smallest|largest|greatest|shortest|longest)\s+(?:length|size)\b",
+               lambda m: {"greatest": "largest"}.get(m.group(2), m.group(2)) + " " + m.group(1), t)
     t = re.sub(r"\b(?:medium|middle|mid)(?:[- ]sized?)\b", "middle", t)
     # seat named by its part: "the (round) hole for the m16 bolt" -> "the m16 hole"; "the m16 bolt's hole"
     t = re.sub(r"\b((?:(?:vertical|round)\s+)?(?:hole|bore|hex pocket|pocket))\s+(?:meant\s+|made\s+)?for\s+(?:the|an?)\s+"
@@ -168,6 +184,17 @@ def _bound_span(t: str, a: int, b: int, grouped: bool) -> tuple[int, int]:
     if n:
         b = n.end()
     return a, b
+
+
+# A subordinate clause describes, it doesn't instruct: "Even though the nut is on its edge, seat the M30 nut ..."
+# ("while you put the bolt in its hole" / "while avoiding the nut" is the instruction itself, not an aside)
+_ASIDE = re.compile(r"\b(?:even though|though|although|while|whereas|because|since|even if|unless|now that)\b"
+                    r"(?!\s+(?:you|we|i)\b)(?!\s+\w+ing\b)[^,.;:]*")
+
+
+# "the hole that matches the larger bolt", "the pocket that fits the M30 nut", "the hole meant for the bolt"
+_SEATREF = re.compile(r"\b(?:hole|bore|pocket)s?\s+(?:that\s+(?:matches|fits|suits|takes)|which\s+(?:matches|fits|takes)|"
+                      r"(?:meant\s+|made\s+|sized\s+)?for|matching|of)\s+(?:the\s+|a\s+)?(?:[\w-]+\s+){0,2}$")
 
 
 def _avoid_spans(t: str) -> list[tuple[int, int]]:
@@ -222,6 +249,10 @@ class _Mention:
     goal_pose: str = ""                  # pose asked for at the destination: "stand the bolt on its head in the tray"
     count: int | None = None             # "both bolts" = 2, "all three nuts" = 3
     avoid: bool = False                  # named in a decoy tail ("leave the M24 bolt where it is"): no goal
+    aside: bool = False                  # in a subordinate clause ("even though the nut is on its edge"): no goal
+    seatref: bool = False                # names a seat by its part: "the hole that matches the larger bolt"
+    anaphor: bool = False                # "that bolt" / "the same bolt": the part named just before
+    dest_ref: "._Mention | None" = None  # the seat-ref mention giving this mention's seat size
 
 
 def _size(kit: str) -> int:
@@ -308,6 +339,12 @@ def _parse_mentions(text: str, use_avoid: bool = True) -> list[_Mention]:
     spans = _avoid_spans(t) if use_avoid else []
     for mt in out:
         mt.avoid = any(a <= mt.start < b for a, b in spans)
+        if any(a <= mt.start < b for a, b in (m.span() for m in _ASIDE.finditer(t))):
+            mt.avoid = mt.aside = True           # no goal, no shared destination, and no part reserved
+        before = t[max(0, mt.start - 60):mt.start]
+        if _SEATREF.search(before) or re.match(r"'s\s+(?:[\w-]+\s+)?(?:hole|bore|hex pocket|pocket)\b", t[mt.end:mt.end + 30]):
+            mt.seatref = True
+        mt.anaphor = bool(re.search(r"\b(?:that|this|the same|the said)\s+$", before))
     # drop mentions that are destinations of a stacking relation ("onto the bolt"): handled in _attach_destinations
     return out
 
@@ -318,6 +355,10 @@ def _attach_destinations(text: str, mentions: list[_Mention]) -> list[_Mention]:
     for i, m in enumerate(mentions):
         if m.avoid:
             continue                             # a decoy tail: neither a part to move nor a relation base
+        if m.seatref:
+            if keep and keep[-1].dest_ref is None:
+                keep[-1].dest_ref = m            # its size names the previous mention's seat; never a goal part
+            continue
         # a mention right after "on/onto/over/through" is the base of a relation, not a part to move
         before = t[max(0, m.start - 30):m.start]
         rel = re.search(r"\b(on top of|onto|on|over|around|through|into)\s+(?:the\s+|a\s+)?(?:[\w'-]+\s+){0,3}$", before)
@@ -391,7 +432,7 @@ def _candidates(parts: list[dict], m: _Mention, used: set[int]) -> list[int]:
     if m.size is not None:
         exact = [i for i in idx if _size(parts[i].get("kit", "")) == m.size]
         idx = exact or idx
-    elif m.kind in ("nut", "washer") and m.rel_size is None:
+    elif m.kind in ("nut", "washer") and m.rel_size is None and not (m.near or m.far):
         main = [i for i in idx if _size(parts[i].get("kit", "")) > CLUTTER_MAX]
         idx = main or idx
     if m.material:
@@ -416,6 +457,11 @@ def _pick(parts: list[dict], idx: list[int], m: _Mention, seats: dict) -> int | 
         # and the medium bolt in its hole" the medium bolt is the middle of all three
         every = _candidates(parts, m, set())
         sizes = sorted({_size(parts[i].get("kit", "")) for i in every} | {_size(parts[i].get("kit", "")) for i in idx})
+        main = [z for z in sizes if z > CLUTTER_MAX]
+        if m.kind != "bolt" and m.rel_size == "mid" and len(main) >= 3:
+            # M12-M20 clutter doesn't shift "the middle-sized nut" (review #40). Only for "middle": clutter never
+            # shares a named part's kind (RULES), so "the smallest of the three nuts" may well be the M12 itself
+            sizes = main
         if m.rel_size == "mid":
             target = sizes[len(sizes) // 2]
         else:
@@ -476,10 +522,14 @@ def _plan(instruction: str, parts: list[dict], seats: dict, use_avoid: bool = Tr
     mentions = _attach_destinations(text, raw)
     out = Plan(ordered=any(w in low for w in ORDER_WORDS))
     used: set[int] = set()
+    copies = _duplicate_detections(parts)
+    if copies:
+        used |= copies                           # a second detection of one physical part is never planned
+        out.notes.append(f"duplicate detections ignored: {sorted(copies)}")
     chosen: list[tuple[_Mention, int]] = []
     # decoy tails first: the part they name is never a goal part ("the other bolt" names whatever is left over)
     for m in raw:
-        if m.avoid and not m.other:
+        if m.avoid and not m.other and not m.aside:
             specific = m.size is not None or m.rel_size or m.near or m.far or m.pose
             if not specific and any(x.kind == m.kind and not x.avoid for x in raw):
                 continue                         # "leave the bolt on the left": a reference we can't resolve
@@ -487,7 +537,25 @@ def _plan(instruction: str, parts: list[dict], seats: dict, use_avoid: bool = Tr
             if i is not None:
                 used.add(i)
                 out.notes.append(f"avoid part {i} ('{m.text}')")
+    # parts named inside a seat reference: they size the seat and are what "that bolt" refers to
+    refs: list[tuple[int, str, int]] = []      # (text position, kind, part index)
+    for m in raw:
+        if m.seatref and not m.avoid:
+            i = _pick(parts, _candidates(parts, m, used), m, seats)
+            if i is not None:
+                refs.append((m.start, m.kind, i))
+                for x in mentions:
+                    if x.dest_ref is m and x.dest_size is None:
+                        x.dest_size = _size(parts[i].get("kit", ""))
     for m in mentions:
+        if m.anaphor and not m.every:
+            prior = [r for r in refs if r[0] < m.start and r[1] == m.kind and r[2] not in used]
+            if prior:
+                i = prior[-1][2]
+                used.add(i)
+                chosen.append((m, i))
+                refs.append((m.start, m.kind, i))
+                continue
         if m.every:
             idx = _candidates(parts, m, used)
             if not idx:
@@ -498,12 +566,20 @@ def _plan(instruction: str, parts: list[dict], seats: dict, use_avoid: bool = Tr
                 used.add(i)
                 chosen.append((m, i))
             continue
-        i = _pick(parts, _candidates(parts, m, used), m, seats)
+        cands = _candidates(parts, m, used)
+        if m.rel_size and m.dest in ("hole", "pocket") and not m.dest_size and not m.dest_rel:
+            # "the smallest nut in the hex pocket that matches its size": only parts that have such a seat can be
+            # meant (an M12 clutter nut has no pocket); the tray takes any part, so ranks there stay as they are
+            pre = "bore_m" if m.dest == "hole" else "hex_m"
+            fit = [j for j in cands if f"{pre}{_size(parts[j].get('kit', ''))}" in seats]
+            cands = fit or cands
+        i = _pick(parts, cands, m, seats)
         if i is None:
             out.notes.append(f"no {m.kind} for '{m.text}'")
             continue
         used.add(i)
         chosen.append((m, i))
+        refs.append((m.start, m.kind, i))
     for m, i in chosen:
         dest = None
         if m.dest == "through" and m.on_mention is not None and m.kind == "bolt":
@@ -545,14 +621,26 @@ def _plan(instruction: str, parts: list[dict], seats: dict, use_avoid: bool = Tr
     over = {g.part: g.dest.split(":", 1)[1] for g in out.goals if g.dest.startswith("over:")}
     if re.search(r"through (it|the washer)", low) and over:
         washer, seat = next(iter(over.items()))
+        t2 = " " + text.lower().replace(",", " , ").replace(".", " . ") + " "
+        starts = sorted(x.start for x in raw)
         for m, i in chosen:
             if m.kind != "bolt":
+                continue
+            # only the subject of the "through" clause goes through the washer, not every bolt mentioned
+            nxt = next((st for st in starts if st > m.start), len(t2))
+            if "through" not in t2[m.end:nxt] and m.dest != "through":
                 continue
             # the bolt goes into the washer's hole and rests on the washer: dest "through:<seat>:<washer index>"
             out.goals = [g for g in out.goals if g.part != i]
             out.goals.append(Goal(i, f"through:{seat}:{washer}", m.text))
             out.notes = [n for n in out.notes if "'" + m.text + "'" not in n]
     _pair_washer_bolt(out, parts, seats)
+    seen_parts: set[int] = set()
+    for g in list(out.goals):                    # a part has at most one goal (engine rule): keep the first
+        if g.part in seen_parts:
+            out.goals.remove(g)
+            out.notes.append(f"dropped a second goal for part {g.part}")
+        seen_parts.add(g.part)
     _one_per_seat(out, parts)
     lead = low.strip()
     if len(out.goals) == 2 and " then " not in low and not any(g.dest.startswith("through:") for g in out.goals):
@@ -603,6 +691,26 @@ def _pair_washer_bolt(out: Plan, parts: list[dict], seats: dict) -> None:
         if sitting:
             out.goals[out.goals.index(gb)] = Goal(gb.part, f"through:{seat}:{sitting[0]}", gb.mention)
             out.notes.append(f"bolt {gb.part} through the washer {sitting[0]} already on {seat}")
+
+
+_FOOTPRINT = {"nut": 1.5, "washer": 1.8, "bolt": 1.0}   # across flats / outer diameter / shank, per mm of M size
+
+
+def _duplicate_detections(parts: list[dict]) -> set[int]:
+    """Two detections of one kit closer than the part's own width can't be two physical parts (a nut's across-flats,
+    a washer's outer diameter, a bolt's shank): the less confident one is a copy (duplicate perceived kits gave one
+    nut two goals on the cameras)."""
+    out: set[int] = set()
+    for i, a in enumerate(parts):
+        for j in range(i + 1, len(parts)):
+            b = parts[j]
+            if a.get("kit") != b.get("kit") or i in out or j in out:
+                continue
+            width = 0.9 * _FOOTPRINT.get(_kind(a), 1.0) * _size(a.get("kit", "")) / 1000.0
+            if math.dist(a["pos"][:2], b["pos"][:2]) < width:
+                ca, cb = float(a.get("confidence", 1.0)), float(b.get("confidence", 1.0))
+                out.add(j if cb <= ca else i)
+    return out
 
 
 def _one_per_seat(out: Plan, parts: list[dict]) -> None:

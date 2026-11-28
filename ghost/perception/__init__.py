@@ -114,6 +114,21 @@ MEASURE_NUT_SIZE = True
 # true centre: M24 0.914, M30 0.880, M36 0.875 of the across-flats, sd ~6%): reading = gain * AF + offset
 NUT_AF_GAIN, NUT_AF_OFFSET = 0.80, 0.0040
 MEASURE_WASHER_SIZE = False   # fraction of a lying bolt's full length its wrist estimate sits toward the head
+# On-edge nuts (issue #74, flag off by default). The teacher tips an on-edge nut over by pushing its top edge along
+# the nut's axis; the axis comes only from the tripods' silhouette search (30 deg steps, 2 views far away: median
+# error ~85 deg on the coverage cells) and the wrist re-look never measured it, so most pushes went across the axis
+# and rolled the nut instead of tipping it (axis error < 30 deg: 13/14 pushes tipped it; >= 60 deg: 1/22). With the
+# flag, the wrist re-look fits the on-edge and the flat nut silhouettes (vision._part_pose_world, 3 deg yaw steps) to
+# the foreground of the detection crop: the on-edge axis is the best on-edge fit's; the class follows the better
+# fit only when it wins by a margin (below); a nut read on edge is never re-sized from the flat-hexagon
+# across-flats reading; and the tripod refreshes keep the measured axis while the nut stays where it was measured.
+ONEDGE_FIX = os.environ.get("RC_ONEDGE_FIX", "1") == "1"   # on since sub5 (#105)
+ONEDGE_MIN_IOU = 0.45            # an on-edge fit below this says nothing about the axis
+ONEDGE_FG_BRIGHTER = os.environ.get("RC_ONEDGE_FG_BRIGHTER", "1") != "0"   # foreground must be brighter than the table
+# Re-class margins (IoU), from 166 wrist re-looks on coverage cells x train seeds 100-102: on edge when the on-edge
+# fit wins by 0.10 (81% of true on-edge looks, 4% of flat ones), flat when the flat fit wins by 0.05 (28% of flat
+# looks, 0% of on-edge ones). Axis error of the on-edge fit there: median 5.8 deg, p90 24 deg (94% under 30).
+ONEDGE_TO_EDGE_MARGIN, ONEDGE_TO_FLAT_MARGIN = 0.10, 0.05
 
 
 def _decode(img) -> np.ndarray | None:
@@ -137,6 +152,7 @@ class Estimator:
         self.held: str | None = None
         self._last_wrist = None
         self._size_votes: dict[str, str] = {}
+        self._edge_axis: dict[str, tuple[np.ndarray, np.ndarray]] = {}   # on-edge nut -> (fitted axis, xy) (#74)
         self._open_claim = None   # part -> kit the last wrist measurement favoured (resize needs two)
         self.followup: tuple[str, int] | None = None
         self.followup_steps = 8
@@ -155,6 +171,7 @@ class Estimator:
         new_episode = self.state is None or step == 0 or step < getattr(self.state, "step", 0)
         if new_episode:
             self._size_votes = {}
+            self._edge_axis = {}
             self._open_claim = None
             self._full(obs, step, first=True)
         elif self.pending:
@@ -399,6 +416,67 @@ class Estimator:
         self.log.append({"step": step, "kind": "release_claim", "part": name, "took": k, "took_kit": c.kit_id,
                          "moved_m": round(float(np.linalg.norm(cur.pos[:2] - c.pos[:2])), 3)})
 
+    def _nut_fit(self, img: np.ndarray, d, cam, xy, kit_id: str, z_table: float) -> dict | None:
+        """Silhouette fit of a nut in the wrist view (#74). Foreground: the detection crop's pixels whose colour differs
+        from the crop border's median by > 20 (as the detector's tripod silhouette search) and that are brighter than
+        it. Models: the kit nut on edge (yaw 0-177 deg in 3 deg steps, then coordinate ascent in yaw and xy) and lying
+        flat (yaw 0-57 deg), rasterised through the wrist camera (vision._rasterize_part_in_crop). Returns the best
+        on-edge IoU, its axis (world, horizontal) and xy, and the best flat IoU; None when the crop is cut by the image
+        edge or the model is unknown."""
+        V = self.V
+        part = getattr(V, "KIT_PARTS", {}).get(kit_id)
+        if part is None or not hasattr(V, "_rasterize_part_in_crop"):
+            return None
+        h, w = img.shape[:2]
+        bx0, by0, bx1, by1 = (float(v) for v in d.xyxy)
+        if bx0 < 3 or by0 < 3 or bx1 > w - 3 or by1 > h - 3:
+            return None
+        x0, y0 = max(0, int(bx0) - 6), max(0, int(by0) - 6)
+        x1, y1 = min(w, int(math.ceil(bx1)) + 6), min(h, int(math.ceil(by1)) + 6)
+        if x1 - x0 < 14 or y1 - y0 < 14:
+            return None
+        patch = np.ascontiguousarray(img[y0:y1, x0:x1]).astype(np.float32)
+        ring = np.ones(patch.shape[:2], dtype=bool)
+        ring[4:-4, 4:-4] = False
+        bg = np.median(patch[ring], axis=0)
+        fg = np.zeros((h, w), dtype=bool)
+        m = np.linalg.norm(patch - bg[None, None, :], axis=-1) > 20.0
+        if ONEDGE_FG_BRIGHTER:
+            # the part's own cast shadow and the darker wood grain also differ from the table's median colour; the
+            # printed part is lighter than the table, so keep only pixels brighter than it
+            m &= patch.mean(axis=-1) > float(bg.mean())
+        fg[y0:y1, x0:x1] = m
+        box = (x0, y0, x1, y1)
+
+        def iou(ptype: str, x: float, y: float, yaw: float) -> float:
+            p, R, _ = V._part_pose_world(part, ptype, x, y, yaw)
+            rast = V._rasterize_part_in_crop(part, np.asarray(p, float) + np.array([0.0, 0.0, z_table]), R, cam, box,
+                                             pad=2)
+            if rast is None:
+                return -1.0
+            (rx0, ry0, rx1, ry1), pred, _hole = rast
+            obs = fg[ry0:ry1, rx0:rx1]
+            return float((pred & obs).sum()) / max(float((pred | obs).sum()), 1.0)
+
+        x, y = float(xy[0]), float(xy[1])
+        e_sc, e_yaw = max((iou("on_edge", x, y, math.radians(a)), math.radians(a)) for a in range(0, 180, 3))
+        if e_sc < 0:
+            return None
+        for step_xy, step_yaw in ((0.002, math.radians(3.0)), (0.001, math.radians(1.5)),
+                                  (0.0005, math.radians(0.75))):
+            for _ in range(6):               # coordinate ascent until no move improves the fit
+                moved = False
+                for dx, dy, dyaw in ((step_xy, 0, 0), (-step_xy, 0, 0), (0, step_xy, 0), (0, -step_xy, 0),
+                                     (0, 0, step_yaw), (0, 0, -step_yaw)):
+                    sc = iou("on_edge", x + dx, y + dy, e_yaw + dyaw)
+                    if sc > e_sc + 1e-6:
+                        e_sc, x, y, e_yaw, moved = sc, x + dx, y + dy, e_yaw + dyaw, True
+                if not moved:
+                    break
+        f_sc = max(iou("lying", float(xy[0]), float(xy[1]), math.radians(a)) for a in range(0, 60, 3))
+        return {"edge_iou": e_sc, "axis": np.array([math.cos(e_yaw), math.sin(e_yaw), 0.0]), "xy": np.array([x, y]),
+                "flat_iou": f_sc}
+
     def _base_world(self) -> np.ndarray:
         """Observations are in the robot base frame; the policy world adds the cell's base offset (0 on the pack engine)."""
         try:
@@ -613,6 +691,12 @@ class Estimator:
             keep = dict(self.state.parts)
             for k, v in named.items():
                 if k != self.held:
+                    if ONEDGE_FIX and k in self._edge_axis and v.shape == "nut" and v.cls() == self.FS.ON_EDGE:
+                        ax, xy = self._edge_axis[k]
+                        if float(np.linalg.norm(v.pos[:2] - xy)) < 0.02:
+                            # still on edge where the wrist fit measured it: the tripods' 30-deg axis search
+                            # must not undo the measured axis
+                            v = replace(v, R=self._rot("nut", ax))
                     keep[k] = v
             self.state = replace(self.state, parts=keep, step=step)
         self.log.append({"step": step, "kind": "full", "n": len(parts)})
@@ -715,6 +799,18 @@ class Estimator:
             return False
         d, pts, anchor = best
         pos, R = cur.pos.copy(), cur.R.copy()
+        fit, cls0 = None, cls
+        if ONEDGE_FIX and cur.shape == "nut" and pts[0] is not None and cur.pos[2] < self.state.table_z + 0.05:
+            fit = self._nut_fit(img, d, cam, pts[0][:2], cur.kit_id, self.state.table_z)
+            if fit is not None:
+                if fit["edge_iou"] > fit["flat_iou"] + ONEDGE_TO_EDGE_MARGIN and fit["edge_iou"] >= ONEDGE_MIN_IOU:
+                    cls = FS.ON_EDGE
+                elif fit["flat_iou"] > fit["edge_iou"] + ONEDGE_TO_FLAT_MARGIN:
+                    cls = FS.FLAT
+                if cls != cls0:          # cast the keypoints again onto the new class's mid-plane
+                    dz = 0.5 * (kit.across_flats - kit.thickness) * (1.0 if cls == FS.ON_EDGE else -1.0)
+                    zs = [z + dz for z in zs]
+                    pts = {k: hit(d, k) for k in (0, 1, 2)}
         if cur.shape == "bolt" and cls == FS.LYING:
             H, T = pts[1], pts[2]
             if H is not None and T is not None and np.linalg.norm(H[:2] - T[:2]) > 0.3 * (kit.length + kit.head_height):
@@ -773,6 +869,13 @@ class Estimator:
         else:
             if pts[0] is not None:
                 pos = np.array([pts[0][0], pts[0][1], cur.pos[2]])
+            if fit is not None and cls == FS.ON_EDGE and fit["edge_iou"] >= ONEDGE_MIN_IOU and pts[0] is not None:
+                pos = np.array([pts[0][0], pts[0][1], zs[0]])
+                R = self._rot("nut", fit["axis"])
+                self._edge_axis[name] = (R[:, 2].copy(), pos[:2].copy())
+            elif cls != cls0 and pts[0] is not None:
+                pos = np.array([pts[0][0], pts[0][1], zs[0]])
+                R = self._rot("nut", np.array([0.0, 0.0, 1.0]), 0.0)
             if cur.shape == "nut" and cls != FS.ON_EDGE and pts[0] is not None:
                 yaw = self._hex_yaw(img, d, cam, self.state.table_z + kit.thickness)
                 if yaw is None:                                     # weak outline: fall back to the keypoints
@@ -793,9 +896,17 @@ class Estimator:
                 pos = pos + bias[0] * right / np.linalg.norm(right) + bias[1] * up / np.linalg.norm(up)
         parts = dict(self.state.parts)
         new_kit = self._measure_kit(cur, cls, pts, d, (w, h)) or cur.kit_id
+        if ONEDGE_FIX and cur.shape == "nut" and (cls == FS.ON_EDGE or fit is None or fit["edge_iou"] >= fit["flat_iou"]):
+            new_kit = cur.kit_id          # the across-flats reading assumes a flat hexagon: not one that may be on edge
         if float(np.linalg.norm(pos[:2] - cur.pos[:2])) < RELOOK_MOVE_GATE_M:
             pos = cur.pos.copy()          # agrees with the current estimate: keep the (better) multi-view position
         parts[name] = replace(cur, pos=pos, R=R, kit_id=new_kit, stamp=step, confidence=max(cur.confidence, float(d.conf)))
+        if cls != cls0:
+            parts[name] = replace(parts[name], pose_class=cls)
+            if cls != FS.ON_EDGE:
+                self._edge_axis.pop(name, None)
+            self.log.append({"step": step, "kind": "nut_reclass", "part": name, "from": cls0, "to": cls,
+                             "edge_iou": round(fit["edge_iou"], 3), "flat_iou": round(fit["flat_iou"], 3)})
         goals = self.state.goals
         if new_kit != cur.kit_id:
             # a "matching" seat follows the measured size: bolt -> bore_mNN, nut -> hex_mNN
@@ -807,7 +918,9 @@ class Estimator:
                              "goals": [(g.part, g.seat) for g in goals]})
         self.state = replace(self.state, parts=parts, goals=goals)
         self.log.append({"step": step, "kind": "relook", "part": name, "moved_m": round(float(np.linalg.norm(pos[:2] - cur.pos[:2])), 4),
-                         "wrist_cls": d.class_name, "wrist_conf": round(float(d.conf), 3), "kit": cur.kit_id})
+                         "wrist_cls": d.class_name, "wrist_conf": round(float(d.conf), 3), "kit": cur.kit_id,
+                         **({"fit": {"edge_iou": round(fit["edge_iou"], 3), "flat_iou": round(fit["flat_iou"], 3),
+                                     "axis": [round(float(v), 3) for v in fit["axis"]]}} if fit is not None else {})})
         return True
 
 
