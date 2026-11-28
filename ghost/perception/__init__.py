@@ -1,5 +1,5 @@
 # Vendored from rc/perception/fastener_source.py by tools/build_teacher_submission.py. Do not edit here.
-"""Cameras -> FastenerState for the teacher line (Ian's perception; vendored into submission/teacher/ghost/perception).
+"""Cameras -> FastenerState for the teacher line (vendored into submission/teacher/ghost/perception).
 
     est = Estimator()                      # loads the hybrid perception (classical cameras + fixture, YOLO-pose parts)
     state = est.update(obs, step)          # obs = the /act request dict; returns the current FastenerState
@@ -187,7 +187,7 @@ class Estimator:
 
     def _rot(self, shape: str, axis, yaw: float = 0.0) -> np.ndarray:
         """FS.rotation_from_axis, never NaN: for a nut whose axis lies along +-x with yaw 0 the helper's in-plane
-        fallback is the zero vector ('cannot convert float NaN to integer'). Retry with a turned yaw,
+        fallback is the zero vector ('cannot convert float NaN to integer' was seen in testing). Retry with a turned yaw,
         then build the frame from world y."""
         with np.errstate(invalid="ignore", divide="ignore"):
             R = self.FS.rotation_from_axis(shape, axis, yaw)

@@ -1,6 +1,6 @@
 """Instruction -> the teacher's goal list, on the parts the state currently holds (judge time).
 
-Runs the vendored planner (`fastener_planner.plan`, Ian's) on the state's parts and seats and converts its goals to
+Runs the vendored planner (`fastener_planner.plan`) on the state's parts and seats and converts its goals to
 `fastener_state.GoalState` in the engine's goal convention, which the teacher's skills read:
 
     planner dest            GoalState

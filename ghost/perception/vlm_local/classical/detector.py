@@ -1,4 +1,4 @@
-"""Learned multi-view YOLO-pose perception for tabletop scenes (engine b23043a).
+"""Learned multi-view YOLO-pose perception for Reality Check tabletop scenes (engine b23043a).
 
 Lazy-loads an Ultralytics YOLO-pose model once from `$RC_WEIGHTS_DIR/perception/detector.pt`
 with `$RC_WEIGHTS_DIR/perception/classes.json`, strictly offline (no network, no telemetry,

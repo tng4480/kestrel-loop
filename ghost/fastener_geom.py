@@ -41,6 +41,10 @@ JOINT_LO = np.array([-6.28319, -6.28319, -2.792526803190927, -6.28319, -6.28319,
 JOINT_HI = -JOINT_LO
 HOME_Q = (np.array([-0.2055, -1.1091, 1.6007, -1.9708, -1.5708, 1.5708]) if _PACK
           else np.array([-2.932028, -1.278959, -2.076159, -1.365526, 1.570474, 0.615173307]))   # engine START_POSE
+# The tool assembly (bracket, wrist camera, 2F-140) is clocked Rz(7 pi / 8) about tool0 +z on the real cell (event
+# pack f864e36, embodiment.TOOL_MOUNT_YAW, as on the real arm). RC_TOOL_MOUNT_YAW overrides it (0 for the GitHub
+# pack 8eda78f, which mounted the gripper coaxially with no clocking).
+TOOL_MOUNT_YAW = float(os.environ.get("RC_TOOL_MOUNT_YAW", "0" if _PACK else str(7 * math.pi / 8)))
 
 
 def rot_z(a: float) -> np.ndarray:

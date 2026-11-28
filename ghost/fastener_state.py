@@ -3,7 +3,7 @@
 
 Two sources fill it:
   * `TruthSource` (this file): true poses from the in-process engine (`TabletopCell`), every step.
-  * a perception source (Ian's files): cameras -> the same dataclass, refreshed when it has a new estimate.
+  * a perception source: cameras -> the same dataclass, refreshed when it has a new estimate.
 The skills re-read `source.observe(...)` every control step, so a refreshed estimate mid-approach (a wrist-camera
 re-look at the hover pose, a re-look after a nudge or after a grasp) is used at once. `hint()` tells the source
 when the arm is at a good vantage (see `Hint`), so it can schedule its re-looks.
@@ -254,7 +254,7 @@ class TruthSource:
     inhand_reliable = True     # it measures a held part exactly (a camera source does not: leave it unset)
 
     def __init__(self, cell, goals_from: str = "task"):
-        """goals_from: "task" (the engine task's goals, exact) or "planner" (Ian's instruction planner on the true
+        """goals_from: "task" (the engine task's goals, exact) or "planner" (the instruction planner on the true
         part list, as the submission will run it)."""
         self.cell = cell
         self.env = cell.env
@@ -273,7 +273,7 @@ class TruthSource:
             self._base = np.zeros(3)
         b = self._base
         self._fixture_spec = spec
-        self._fixture = FixtureState(fp.x - b[0], fp.y - b[1], fp.yaw, float(spec["block"]["top_z"]) * mm,
+        self._fixture = FixtureState(fp.x - b[0], fp.y - b[1], fp.yaw, float(spec["block"]["top_z"]) * mm - b[2],
                                      (spec["block"]["x"][0] * mm, spec["block"]["x"][1] * mm),
                                      (0.5 * spec["footprint"][0] * mm, 0.5 * spec["footprint"][1] * mm))
         self._seats = {sid: SeatState(sid, s.kind, np.array(s.xy, float) - b[:2], float(s.top_z) - b[2], float(s.floor_z) - b[2],

@@ -54,6 +54,16 @@ PROFILES: dict[str, dict] = {
         # printed fixture rgba (0.27, 0.79, 0.95): bright cyan on a dark wood table (new engine 8eda78f renders:
         # fixture B-R +130..+165, lum 150-190; table B-R -10..-15, lum 50-70; grey parts B-R ~0, lum 105-130)
         "fixture_colour": "cyan",
+        # event pack f864e36: bracket, wrist camera and 2F-140 clocked Rz(7*pi/8) about tool0 +z (embodiment.py
+        # TOOL_MOUNT_YAW), and the engine's START_POSE
+        "tool_mount_yaw_deg": 157.5,
+        "home_q": [-2.932028, -1.278959, -2.076159, -1.365526, 1.570474, 0.615173307],
+        # step-0 palm position in the observation frame at the engine's START_POSE (pack 8eda78f), and the seat-rim
+        # biases of that wrist view (world xy, metres; tools/diag_seat_refine.py --calib-out, seeds 0-14): the
+        # strongest rim edge is partly an inner wall or floor, so it sits toward the robot (-x) in this view
+        "home_ee_obs": [0.5254, -0.0662, 0.3973],
+        "seat_rim_bias": {"bore_m16": [-0.0013, -0.0017], "bore_m24": [-0.0044, -0.0017], "bore_m30": [-0.0031, -0.0001],
+                          "hex_m24": [-0.0030, 0.0005], "hex_m30": [-0.0071, 0.0002], "hex_m36": [-0.0062, 0.0004]},
     },
 }
 
@@ -85,7 +95,11 @@ TABLE_Y = (_tc[1] - 0.5 * _ts[1], _tc[1] + 0.5 * _ts[1])
 
 FIXTURE_NOMINAL_XY = (float(CELL["fixture_nominal"][0]), float(CELL["fixture_nominal"][1]))
 FIXTURE_NOMINAL_YAW = math.radians(float(CELL["fixture_nominal"][2]))
-FIXTURE_COLOUR = str(CELL.get("fixture_colour", "pack"))   # "pack": light fixture on a blue table; "cyan": real cell
+FIXTURE_COLOUR = str(CELL.get("fixture_colour", "pack"))
+HOME_EE_OBS = tuple(CELL["home_ee_obs"]) if "home_ee_obs" in CELL else None
+TOOL_MOUNT_YAW = math.radians(float(CELL.get("tool_mount_yaw_deg", 0.0)))
+HOME_Q_CELL = tuple(CELL["home_q"]) if "home_q" in CELL else None
+SEAT_RIM_BIAS = {k: tuple(v) for k, v in (CELL.get("seat_rim_bias") or {}).items()}   # "pack": light fixture on a blue table; "cyan": real cell
 
 REFERENCE_ORIGIN = tuple(CELL["reference_origin"])
 LAYOUT_SHIFT = (FIXTURE_NOMINAL_XY[0] - REFERENCE_ORIGIN[0], FIXTURE_NOMINAL_XY[1] - REFERENCE_ORIGIN[1])

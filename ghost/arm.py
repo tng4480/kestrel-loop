@@ -174,11 +174,35 @@ class NumpyArm:
         out.append(np.column_stack([fk.ee_pos + g[:, :3] @ fk.ee_rot.T, g[:, 3]]))
         return np.concatenate(out, 0)
 
+    def self_collision(self, q: np.ndarray, gap: float = 0.06, margin: float = 0.004) -> float:
+        """Deepest penetration (m, > margin to count) of the wrist links and the gripper/bracket into the upper arm
+        or the forearm (a folded elbow: forearm vs wrist_3, as MuJoCo's own self-contacts would flag). 0 = clear."""
+        fk = forward_kinematics(np.asarray(q, float))
+
+        def link(i):
+            s = self._arm_sph[i]
+            return np.column_stack([fk.joint_pos_world[i] + s[:, :3] @ fk.link_rots[i].T, s[:, 3]]) if len(s) else None
+        k = int(np.argmin(np.abs(self._grip_gap - gap)))
+        g = self._grip_sph[k][::6]
+        far = [x for x in (link(4), link(5), np.column_stack([fk.ee_pos + g[:, :3] @ fk.ee_rot.T, g[:, 3]]))
+               if x is not None]
+        near = [x for x in (link(1), link(2)) if x is not None]
+        worst = 0.0
+        for A in far:
+            for B in near:
+                d = np.linalg.norm(A[:, None, :3] - B[None, :, :3], axis=2) - A[:, None, 3] - B[None, :, 3]
+                worst = max(worst, float(-d.min()))
+        return worst if worst > margin else 0.0
+
     def collisions(self, q: np.ndarray, fixture_xyyaw=None, gap: float = 0.06, margin: float = 0.0,
                    table: bool = True) -> list[tuple[str, float]]:
-        """Approximate robot contacts at arm pose q: ("table" | "fixture<i>", penetration depth). Empty = clear."""
+        """Approximate robot contacts at arm pose q: ("table" | "fixture<i>" | "self", penetration depth). Empty =
+        clear."""
         sph = self.robot_spheres(q, gap)
         out = []
+        pen_self = self.self_collision(q, gap)
+        if pen_self > 0:
+            out.append(("self", pen_self))
         if table:
             pen = (_table_z() + margin) - (sph[:, 2] - sph[:, 3])
             if float(pen.max()) > 0:

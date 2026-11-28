@@ -20,6 +20,7 @@ BASE_WORLD = np.zeros(3, dtype=np.float64)
 
 # Home joint configuration (rad) from embodiment.py / docs/api.md
 from .fastener_geom import HOME_Q as _HOME_Q  # noqa: E402  the engine's start pose for this cell
+from .fastener_geom import TOOL_MOUNT_YAW  # noqa: E402  tool assembly clocking about tool0 +z
 HOME_Q = np.asarray(_HOME_Q, dtype=np.float64)
 
 # Protocol limits (docs/api.md, RULES.md)
@@ -54,7 +55,8 @@ PAD_TIP_NUT_EDGE = 0.1372
 PAD_TIP_WASHER = 0.1329
 PAD_HALF_WIDTH_X = 0.0135
 
-# Team bracket + Gemini 336 camera housing in tool0 frame (embodiment.py)
+# Team bracket + Gemini 336 camera housing in the tool_mount frame (embodiment.py): tool0 turned TOOL_MOUNT_YAW
+# about its +z (7 pi / 8 on the real cell). Positions and axes below are in tool_mount.
 GRIPPER_SPACER_M = 0.0244
 BASE_MOUNT_Z_M = 0.007
 GRIPPERFRAME_Z_M = 0.100
@@ -242,12 +244,13 @@ _LINK_STATIC = (
 _R_FLANGE = quat_to_mat(np.array([0.5, -0.5, -0.5, -0.5]))
 _R_TOOL0 = _R_FLANGE @ quat_to_mat(np.array([0.5, 0.5, 0.5, 0.5]))
 _P_SITE_IN_TOOL0 = np.array([0.0, 0.0, TOOL0_TO_SITE_Z], dtype=np.float64)
-_R_SITE_IN_TOOL0 = quat_to_mat(np.array([0.7071, 0.0, 0.0, -0.7071]))
+_R_MOUNT_IN_TOOL0 = _rot_z(TOOL_MOUNT_YAW)
+_R_SITE_IN_TOOL0 = _R_MOUNT_IN_TOOL0 @ quat_to_mat(np.array([0.7071, 0.0, 0.0, -0.7071]))
 
-# Wrist camera orientation in tool0 from WRIST_CAMERA_XYAXES
+# Wrist camera orientation in tool0 from WRIST_CAMERA_XYAXES (given in tool_mount)
 _CAM_X = WRIST_CAMERA_XYAXES[:3]
 _CAM_Y = WRIST_CAMERA_XYAXES[3:6]
-_R_WRIST_CAM_IN_TOOL0 = np.column_stack([_CAM_X, _CAM_Y, np.cross(_CAM_X, _CAM_Y)])
+_R_WRIST_CAM_IN_TOOL0 = _R_MOUNT_IN_TOOL0 @ np.column_stack([_CAM_X, _CAM_Y, np.cross(_CAM_X, _CAM_Y)])
 
 
 @dataclass
@@ -286,7 +289,7 @@ def forward_kinematics(q: np.ndarray) -> FKResult:
     tool0_rot = R @ _R_TOOL0
     ee_pos = tool0_pos + tool0_rot @ _P_SITE_IN_TOOL0
     ee_rot = tool0_rot @ _R_SITE_IN_TOOL0
-    cam_pos = tool0_pos + tool0_rot @ CAMERA_HOUSING_POS
+    cam_pos = tool0_pos + tool0_rot @ (_R_MOUNT_IN_TOOL0 @ CAMERA_HOUSING_POS)
 
     return FKResult(
         ee_pos=ee_pos,
@@ -312,7 +315,7 @@ def wrist_camera_pose(q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     Columns of cam_rot_world are OpenGL/MuJoCo camera axes: +X right, +Y up, -Z forward.
     """
     res = forward_kinematics(q)
-    pos = res.tool0_pos + res.tool0_rot @ WRIST_CAMERA_POS
+    pos = res.tool0_pos + res.tool0_rot @ (_R_MOUNT_IN_TOOL0 @ WRIST_CAMERA_POS)
     rot = res.tool0_rot @ _R_WRIST_CAM_IN_TOOL0
     return pos, rot
 

@@ -1,4 +1,4 @@
-"""Classical calibrated multi-view RGB perception for tabletop scenes.
+"""Classical calibrated multi-view RGB perception for Reality Check tabletop scenes.
 
 Uses ONLY policy-wire inputs:
   - RGB images (`left`, `right`, `wrist`, optional `goal`)
@@ -82,7 +82,7 @@ FIXTURE_TRAY_WALL_Z = 0.022
 FIXTURE_BLOCK_TOP_Z = 0.115
 FIXTURE_TRAY_INNER_X = (-0.121, -0.026)
 FIXTURE_TRAY_INNER_Y = (-0.111, 0.111)
-# Fixture inlay text bounding box on -y face (metres, fixture-local)
+# REALITY CHECK inlay text bounding box on -y face (metres, fixture-local)
 FIXTURE_TEXT_X = (-0.013, 0.112)
 FIXTURE_TEXT_Z = (0.021, 0.061)
 
@@ -1766,7 +1766,7 @@ def _score_leaning_bolt_right(
     fg_face = fix_full & (lum > max(112.0, negy_lum + 22.0)) & (~rm)
     fg_all = fg_table | fg_face
 
-    # Ignore inlay text pixels that lie OUTSIDE our predicted bolt silhouette!
+    # Ignore REALITY CHECK text pixels that lie OUTSIDE our predicted bolt silhouette!
     eval_mask = (~rm) & (~(fix_text & (~pred)))
     pred_e = pred & eval_mask
     fg_e = fg_all & eval_mask
@@ -2118,7 +2118,7 @@ def estimate_scene(obs: dict[str, Any]) -> dict[str, Any]:
     identifies parts and sizes, triangulating with the classical cameras and placing parts against the classical
     fixture. `RC_HYBRID=0` restores the organiser behaviour (detector geometry when confident).
     """
-    classical = _estimate_scene_classical(obs)
+    classical = _estimate_scene_classical(obs, fixture_hint=_wrist_fixture_hint(obs))
     if isinstance(obs, dict):
         try:
             from . import detector as _det
@@ -2144,7 +2144,129 @@ def estimate_scene(obs: dict[str, Any]) -> dict[str, Any]:
     return classical
 
 
-def _estimate_scene_classical(obs: dict[str, Any]) -> dict[str, Any]:
+_HINT_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _grad_mag(img: np.ndarray) -> np.ndarray:
+    import cv2
+    g = cv2.GaussianBlur(cv2.cvtColor(np.ascontiguousarray(img), cv2.COLOR_RGB2GRAY).astype(np.float32), (3, 3), 0)
+    return np.hypot(cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3))
+
+
+def _sample_bilinear(G: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    h, w = G.shape
+    ok = (u >= 0) & (u < w - 1) & (v >= 0) & (v < h - 1)
+    ui, vi = np.clip(u, 0, w - 2), np.clip(v, 0, h - 2)
+    u0, v0 = np.floor(ui).astype(int), np.floor(vi).astype(int)
+    a, b = ui - u0, vi - v0
+    val = (G[v0, u0] * (1 - a) * (1 - b) + G[v0, u0 + 1] * a * (1 - b) + G[v0 + 1, u0] * (1 - a) * b
+           + G[v0 + 1, u0 + 1] * a * b)
+    return np.where(ok, val, 0.0)
+
+
+def _refine_seat_rim(G: np.ndarray, cam: Camera, c_xy: np.ndarray, z: float, radii: list[float],
+                     span: float = 0.010, step: float = 0.001, n_rim: int = 64) -> np.ndarray:
+    """World xy centre of the seat-mouth rim (one of `radii`, on the plane z) that best follows image edges near c_xy:
+    coarse grid +-span at `step`, then +-2 steps at step/4."""
+    phi = np.linspace(0, 2 * math.pi, n_rim, endpoint=False)
+    best_sc, best_c = -1.0, np.asarray(c_xy, float)
+    for centre, s, st in ((np.asarray(c_xy, float), span, step), (None, 2 * step, step / 4)):
+        c0 = best_c if centre is None else centre
+        ax = np.arange(-s, s + 1e-9, st)
+        gx, gy = np.meshgrid(c0[0] + ax, c0[1] + ax, indexing="ij")
+        cand = np.stack([gx.ravel(), gy.ravel()], 1)
+        for r in radii:
+            pts = np.concatenate([cand[:, None, 0:1] + r * np.cos(phi)[None, :, None],
+                                  cand[:, None, 1:2] + r * np.sin(phi)[None, :, None],
+                                  np.full((len(cand), n_rim, 1), z)], 2).reshape(-1, 3)
+            u, v, _d = cam.project(pts)
+            sc = _sample_bilinear(G, u, v).reshape(len(cand), n_rim).mean(1)
+            k = int(np.argmax(sc))
+            if sc[k] > best_sc:
+                best_sc, best_c = float(sc[k]), cand[k].copy()
+    return best_c
+
+
+def _at_home(obs: dict[str, Any]) -> bool:
+    home = _cell.HOME_EE_OBS
+    p = (obs.get("proprio") or {}).get("ee_pos")
+    try:
+        return home is not None and float(np.linalg.norm(np.asarray(p, float)[:3] - np.asarray(home, float))) < 0.03
+    except (TypeError, ValueError):
+        return False
+
+
+def _wrist_fixture_hint(obs: dict[str, Any]) -> dict[str, Any] | None:
+    """Fixture pose from the detector's seat keypoints in the wrist view alone (real cell). The wrist camera's pose
+    comes from the joint readings, so it is exact; the tripods are jittered per episode, and the silhouette fit does
+    not match the cyan fixture well (14-37 mm). Keypoints are cast onto the seat-top plane and fitted rigidly to the
+    known seat layout. None (use the silhouette fit) when off ($RC_WRIST_FIXTURE=0, default on for the cyan cell),
+    without a detector, or when fewer than 3 seats are seen."""
+    flag = os.environ.get("RC_WRIST_FIXTURE", "1" if _cell.FIXTURE_COLOUR == "cyan" else "0")
+    if flag == "0" or not isinstance(obs, dict):
+        return None
+    ep = str(obs.get("episode_id") or "")
+    if not _at_home(obs):
+        return _HINT_CACHE.get(ep)        # later refreshes: the step-0 (home view) fixture of this episode
+    try:
+        from . import detector as _det
+        if not (_det.detector_enabled() and _det.detector_weights_path().is_file()):
+            return None
+        det = _det.get_detector()
+        img = _decode_image((obs.get("images") or {}).get("wrist"))
+        if det is None or img is None:
+            return None
+        cams = _det.build_nominal_cameras(obs, {"wrist": img})
+        if "wrist" not in cams:
+            return None
+        fx_dets = [d for d in det.predict_views({"wrist": img}).get("wrist", []) if d.kind == "fixture"]
+        if not fx_dets:
+            return None
+        best = max(fx_dets, key=lambda d: d.conf)
+        r = _det.reconstruct_fixture({"wrist": best}, {"wrist": cams["wrist"]}, det.fixture_kpt_seats,
+                                     det.fixture_seat_spec)
+        if not r.get("detected") or len(r.get("observed_seats") or {}) < 3:
+            return None
+        # Refine every seat on its mouth rim (the keypoints are 2-8 px off; the camera is exact), remove the home
+        # view's rim bias, and fit the fixture rigidly to the refined seats: worst seat 7.3 -> 1.0 mm (held-out seeds)
+        if os.environ.get("RC_SEAT_RIMS", "1") != "0":
+            _s0, meta = _seats_from_fixture_pose(float(r["fixture_position"][0]), float(r["fixture_position"][1]),
+                                                 float(r["fixture_yaw"]))
+            G = _grad_mag(img)
+            local, world = [], []
+            for sid in det.fixture_kpt_seats.values():
+                m = meta.get(sid) or {}
+                if m.get("kind") == "hole_vertical":
+                    r0 = 0.5 * float(m["diameter"])
+                    radii = [r0, r0 + 0.004, r0 + 0.008]
+                elif m.get("kind") == "hex_pocket":
+                    af = float(m["across_flats"])
+                    radii = [0.5 * af, 0.5245 * af, 0.97 * af / math.sqrt(3)]
+                else:
+                    continue
+                top = float(det.fixture_seat_spec[sid][1]) if sid in det.fixture_seat_spec else FIXTURE_BLOCK_TOP_Z
+                c = _refine_seat_rim(G, cams["wrist"], np.asarray(_s0[sid][:2], float), top, radii)
+                c = c - np.asarray(_cell.SEAT_RIM_BIAS.get(sid, (0.0, 0.0)), float)
+                if sid not in det.fixture_seat_spec:
+                    continue
+                local.append(det.fixture_seat_spec[sid][0])
+                world.append(c)
+            if len(world) >= 4:
+                fx2, fy2, fyaw2, res = _det._fit_rigid_2d(np.asarray(local, float), np.asarray(world, float),
+                                                         np.ones(len(world)))
+                if float(np.max(res)) < 0.006 and math.hypot(fx2 - r["fixture_position"][0],
+                                                            fy2 - r["fixture_position"][1]) < 0.02:
+                    seats2, meta2 = _seats_from_fixture_pose(fx2, fy2, fyaw2)
+                    r = dict(r, fixture_position=[float(fx2), float(fy2), 0.0], fixture_yaw=float(fyaw2), seats=seats2,
+                             seat_meta=meta2, rim_residual_max=float(np.max(res)), fixture_confidence=0.95)
+        _HINT_CACHE.clear()
+        _HINT_CACHE[ep] = r
+        return r
+    except Exception:  # noqa: BLE001  the silhouette fit remains the fallback
+        return None
+
+
+def _estimate_scene_classical(obs: dict[str, Any], fixture_hint: dict[str, Any] | None = None) -> dict[str, Any]:
 
     raw_images = obs.get("images") or {}
     img_left = _decode_image(raw_images.get("left"))
@@ -2178,7 +2300,11 @@ def _estimate_scene_classical(obs: dict[str, Any]) -> dict[str, Any]:
     # 2. Fixture pose estimation
     goal_cam: Camera | None = None
     use_goal = _is_valid_goal_image(img_goal)
-    if use_goal and img_goal is not None:
+    if fixture_hint is not None:
+        fixture_xyyaw = np.array([float(fixture_hint["fixture_position"][0]), float(fixture_hint["fixture_position"][1]),
+                                  float(fixture_hint["fixture_yaw"])])
+        fix_conf = float(fixture_hint.get("fixture_confidence", 0.8))
+    elif use_goal and img_goal is not None:
         Hg, Wg = img_goal.shape[:2]
         goal_cam = Camera("goal", np.array(GOAL_CAMERA_POS, float), _look_mat(GOAL_CAMERA_POS, GOAL_CAMERA_TARGET), GOAL_CAMERA_FOVY, Wg, Hg)
         g_sf, _, g_gf, g_gc = _edge_maps(img_goal)
