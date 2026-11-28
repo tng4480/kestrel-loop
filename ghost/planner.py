@@ -226,6 +226,7 @@ class Plan:
     goals: list[Goal] = field(default_factory=list)
     ordered: bool = False
     notes: list[str] = field(default_factory=list)
+    order_cue: str = ""     # ordered plans: "strong" or "weak" (order_cue()); metadata only, `ordered` is unchanged
 
 
 @dataclass
@@ -505,12 +506,34 @@ def _seat_for(m: _Mention, part: dict, seats: dict) -> str | None:
     return None
 
 
+# issue #80: plain sequencing ("A, then B") is how the engine words UNORDERED tasks too (public bolt_and_nut_to_fixture:
+# "Put the smaller of the two bolts in its matching hole, then the nut in its matching hex pocket." is unordered).
+# order_cue() tells a strong cue (an explicit dependency: first, before, only then/after, in this order, must, once, ...)
+# from weak sequencing only (then, followed by, next, afterwards, finally). Metadata: the plan stays ordered either
+# way; the teacher's soft_then flag (default off) lets a weakly ordered plan move on past a stuck goal.
+_STRONG_ORDER = re.compile(r"\b(first|firstly|before|only (then|after|once|when)|in (this|that|the given|the stated|the "
+                           r"same|exactly this) order|must|once|after|step (one|1)|begin (by|with)|start (by|with)"
+                           r"|to (start|begin)|when you are done|not until)\b|\b1\)")
+
+
+def order_cue(instruction: str) -> str:
+    """'strong', 'weak' (sequencing words only) or '' (no order word at all)."""
+    low = " " + _normalize(instruction or "").lower() + " "
+    if _STRONG_ORDER.search(low):
+        return "strong"
+    return "weak" if any(w in low for w in ORDER_WORDS) else ""
+
+
 def plan(instruction: str, parts: list[dict], seats: dict, use_avoid: bool = True) -> Plan:
     out = _plan(instruction, parts, seats, use_avoid)
+    if out.ordered:
+        out.order_cue = order_cue(instruction) or "strong"
     if EMPTY_PLAN_FALLBACK and use_avoid and not out.goals:
         alt = _plan(instruction, parts, seats, False)
         if alt.goals:
             alt.notes.append("decoy tails left no goal: planned without them")
+            if alt.ordered:
+                alt.order_cue = order_cue(instruction) or "strong"
             return alt
     return out
 
