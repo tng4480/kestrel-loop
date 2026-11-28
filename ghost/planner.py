@@ -142,11 +142,46 @@ _AVOID = [
 ]
 
 
+# Regression guards for the decoy tails above (sub2 -> sub3 hunt). Without them a tail ran to the end of the sentence
+# ("Ignore the clutter and put the M16 bolt into its hole" marked the bolt as a decoy), the plan came out empty and
+# the arm idled: an exact 0 on every repetition.
+AVOID_CLAUSE_BOUND = True     # a tail covers only its own clause and at most the first part noun in it
+EMPTY_PLAN_FALLBACK = True    # tails that leave no goal at all are ignored (an empty plan scores 0 for certain)
+_CLAUSE_END = re.compile(r"\s,|,|:|\b(?:and|while|then|so|but|before|after|when|whilst|instead)\b")
+_AVOID_LEAVE_BOUNDED = re.compile(r"\b(?:leave|leaving|keep|keeping)\s+(the\s[^.;,]*?)\s+(?:where it is|alone|untouched|"
+                                  r"in place|as it is|on the table|out of [^.;,]*|where it was)")
+_AVOID_SURE_BOUNDED = re.compile(r"\bmake sure\s+(the\s[^.;,]*?)\s+(?:does not|doesn't|do not|don't|never|stays|remains)\b")
+
+
+def _bound_span(t: str, a: int, b: int, grouped: bool) -> tuple[int, int]:
+    """Cut an ungrouped tail ("ignore ...", "do not move ...") at the end of its clause and after its first part
+    noun: the tail names one part, the rest of the sentence is the task."""
+    if grouped:
+        return a, b
+    # skip the trigger words themselves ("apart from", "do not touch"), then cut at a clause boundary
+    head = re.match(r"\s*,?\s*\S+(?:\s+(?:not|from|touch|move|use|pick up|grab|disturb|place|put|insert|lift))?", t[a:b])
+    start = a + (head.end() if head else 0)
+    c = _CLAUSE_END.search(t, start, b)
+    if c:
+        b = c.start()
+    n = _NOUN.search(t, start, b)
+    if n:
+        b = n.end()
+    return a, b
+
+
 def _avoid_spans(t: str) -> list[tuple[int, int]]:
     spans = []
-    for rx in _AVOID:
+    for k, rx in enumerate(_AVOID):
+        if AVOID_CLAUSE_BOUND and k == 1:
+            rx = _AVOID_LEAVE_BOUNDED
+        elif AVOID_CLAUSE_BOUND and k == 4:
+            rx = _AVOID_SURE_BOUNDED
         for m in rx.finditer(t):
-            spans.append(m.span(1) if m.groups() else m.span())
+            a, b = m.span(1) if m.groups() else m.span()
+            if AVOID_CLAUSE_BOUND:
+                a, b = _bound_span(t, a, b, bool(m.groups()))
+            spans.append((a, b))
     return spans
 
 
@@ -202,7 +237,7 @@ _NOUN = re.compile(r"\b(bolts?|nuts?|washers?)\b")
 _PRON = re.compile(r"\b(it|them|this|that one)\b")
 
 
-def _parse_mentions(text: str) -> list[_Mention]:
+def _parse_mentions(text: str, use_avoid: bool = True) -> list[_Mention]:
     t = " " + text.lower().replace(",", " , ").replace(".", " . ") + " "
     out: list[_Mention] = []
     for m in _NOUN.finditer(t):
@@ -270,7 +305,7 @@ def _parse_mentions(text: str) -> list[_Mention]:
         if sm and mt.size is None:
             mt.size = SIZE_OF.get(sm.group(1))
         out.append(mt)
-    spans = _avoid_spans(t)
+    spans = _avoid_spans(t) if use_avoid else []
     for mt in out:
         mt.avoid = any(a <= mt.start < b for a, b in spans)
     # drop mentions that are destinations of a stacking relation ("onto the bolt"): handled in _attach_destinations
@@ -424,10 +459,20 @@ def _seat_for(m: _Mention, part: dict, seats: dict) -> str | None:
     return None
 
 
-def plan(instruction: str, parts: list[dict], seats: dict) -> Plan:
+def plan(instruction: str, parts: list[dict], seats: dict, use_avoid: bool = True) -> Plan:
+    out = _plan(instruction, parts, seats, use_avoid)
+    if EMPTY_PLAN_FALLBACK and use_avoid and not out.goals:
+        alt = _plan(instruction, parts, seats, False)
+        if alt.goals:
+            alt.notes.append("decoy tails left no goal: planned without them")
+            return alt
+    return out
+
+
+def _plan(instruction: str, parts: list[dict], seats: dict, use_avoid: bool = True) -> Plan:
     text = _normalize(instruction or "")
     low = " " + text.lower() + " "
-    raw = _parse_mentions(text)
+    raw = _parse_mentions(text, use_avoid)
     mentions = _attach_destinations(text, raw)
     out = Plan(ordered=any(w in low for w in ORDER_WORDS))
     used: set[int] = set()
