@@ -227,6 +227,10 @@ class TeacherConfig:
     bore_probe: bool = True     # (sub4 candidate) camera sources: centre a bolt in its bore by touch before letting go
     fixture_corr: bool = True   # ... and shift every later seat by the fixture offset that reveals
     fixture_corr_max: float = 0.012   # larger offsets are not believed (m)
+    goal_step_cap: int = 450      # (flag, default off; steps, e.g. 450) a goal whose first two attempts took longer than
+                                # this returns once, so the other goals are tried before its later attempts
+    lean_topdown: bool = True   # (flag, default off) a leaning bolt whose side-grasp pose the arm cannot reach is gripped
+                                # from straight above instead (then laid down / carried as any side-held bolt)
     probe_gate: float = 0.005    # (flag, default off; m, e.g. 0.005) camera sources: a bolt whose bore probe finds no wall,
                                 # or a bore centre further than this from the camera's, is not in its bore (64+16 b&n
                                 # reps: every seated bolt probed <= 2.8 mm; the two beside the bore: no wall, 11.2 mm):
@@ -1292,7 +1296,47 @@ class Teacher:
             return best[1], Rs
 
         ps, Rs = pose()
+        if self.cfg.lean_topdown and not self._pose_reachable(ps, Rs, 0.08):
+            # the side pose (hand beyond the bolt, reaching back at the block) is out of the arm's reach: the moves
+            # toward it run to their step caps (public b&n seed 7002: 412 steps of approach, the close 12 mm short).
+            # Grip the shank from straight above instead, pads either side of the lean plane
+            def pose_top():
+                p, R = self.pose(name)
+                a = R[:, 0]
+                h = np.array([a[0], a[1], 0.0])
+                if float(np.linalg.norm(h)) < 0.05:
+                    h = np.array([to_fix[1], -to_fix[0], 0.0])
+                h /= float(np.linalg.norm(h))
+                Rt = frame(z=DOWN, x=h)
+                reach_tip = self.r.reach_for_gap(g.diameter) + float(self.r.pad_half[1])
+                best = None
+                for s in np.linspace(g.tip_x + 0.010, g.under_head_x - 0.010, 15):
+                    c = p + s * a
+                    pt = c - (reach_tip - 0.012) * DOWN
+                    if self.pad_low_z_free(pt, Rt, g.diameter) < self.s.table_z + 0.004:
+                        continue
+                    cost = float(to_fix @ (c - p))        # the shank point furthest from the block the pads can take
+                    if best is None or cost < best[0]:
+                        best = (cost, pt)
+                if best is None:
+                    best = (0, p + 0.5 * g.tip_x * a - (reach_tip - 0.012) * DOWN)
+                return best[1], Rt
+
+            pt, Rt = pose_top()
+            if self._pose_reachable(pt, Rt, 0.08):
+                self.trace.events.append(f"{self.step}: {name} side grasp out of reach: from above")
+                self._lean_top = name
+                yield from self._grasp_at(name, pt, Rt, width=g.diameter, approach=Rt[:, 2], hover=0.08, track=pose_top)
+                return
         yield from self._grasp_at(name, ps, Rs, width=g.diameter, approach=Rs[:, 2], hover=0.08, track=pose)
+
+    def _pose_reachable(self, ps: np.ndarray, Rs: np.ndarray, hover: float) -> bool:
+        """Does the arm's IK reach the grasp pose and its hover pose (backed off along the site z)?"""
+        q, ok = self.arm.solve(self.q, ps - hover * Rs[:, 2], Rs, iters=150)
+        if not ok or not self._box_ok(q):     # inside the safety box too: the governor holds a command at its planes
+            return False
+        q, ok = self.arm.solve(q, ps, Rs, iters=80)
+        return bool(ok and self._box_ok(q))
 
     def pad_low_z_free(self, ps: np.ndarray, Rs: np.ndarray, width: float) -> float:
         """Lowest pad corner for a site pose with the pads closed on a part of `width` (from the calibration)."""
@@ -2398,7 +2442,16 @@ class Teacher:
                 float(np.linalg.norm(self.pose(name)[0][:2] - self.suspect[name])) < 0.01:
             return                                     # still reported where grasps found nothing: later
         prior = self.trace.attempts.get(name, 0)
+        t_goal = self.step
         for attempt in range(self.cfg.max_attempts):
+            if self.cfg.goal_step_cap > 0 and attempt >= 2 and self.held is None and \
+                    self.step - t_goal > self.cfg.goal_step_cap and len(self.s.goals) > 1 and \
+                    name not in getattr(self, "_capped", set()):
+                # two attempts took this long (slow misses): the other goals get their turn, the rounds come back
+                self._capped = getattr(self, "_capped", set()) | {name}
+                self.trace.events.append(f"{self.step}: {name} {attempt} attempts took {self.step - t_goal} steps: "
+                                         f"the other goals first")
+                return
             if (prior or attempt) and self._order_skip(goal) and name not in self._order_bailed:
                 # ladder, ordered: too few steps left to finish this goal and the later ones in order
                 self._order_bailed.add(name)
@@ -2539,6 +2592,13 @@ class Teacher:
                 yield from self.lift(0.08)
                 continue
             wrong = self.touch_mismatch(name, want)
+            if wrong is not None and getattr(self, "_lean_top", None) == name and \
+                    abs(self.r.gap() - g.diameter) < 0.003:
+                # lean_topdown: the pads hold the leaning shank askew, the reading is a little under its diameter
+                self.trace.events.append(f"{self.step}: {name} touch reads {wrong} ({self.r.gap() * 1000:.1f} mm) on a "
+                                         f"from-above hold of the leaning shank: keeping it")
+                wrong = None
+            self._lean_top = None
             if wrong is not None and self.cfg.touch_head_keep and g.shape == "bolt" and seat is not None and \
                     seat.kind == TRAY and self.touch_other_hold(name, want):
                 self.trace.events.append(f"{self.step}: {name} touch reads {wrong} ({self.r.gap() * 1000:.1f} mm), "
