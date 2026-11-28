@@ -36,12 +36,118 @@ MATERIAL_WORDS = {
     "aluminium": "aluminium", "aluminum": "aluminium", "silver": "aluminium",
     "stainless": "stainless_steel", "steel": "stainless_steel", "grey": "stainless_steel", "gray": "stainless_steel",
 }
-SMALL = ("smaller", "smallest", "small", "shorter", "shortest", "thinner", "thinnest", "little")
-LARGE = ("larger", "largest", "large", "bigger", "biggest", "big", "longer", "longest", "thicker", "thickest")
-ORDER_WORDS = (" then ", "first", " before ", " after ", "followed by", "next,", "finally")
+SMALL = ("smaller", "smallest", "small", "shorter", "shortest", "thinner", "thinnest", "little", "littlest", "tiniest",
+         "tiny", "narrowest", "narrower")
+LARGE = ("larger", "largest", "large", "bigger", "biggest", "big", "longer", "longest", "thicker", "thickest", "widest",
+         "wider", "wide")
+MID = ("middle", "medium", "mid")
+ORDER_WORDS = (" then ", "first", " before ", " after ", "followed by", "next,", "finally", "step one", "step 1", "1)",
+               "afterwards", "once ", "when you are done", "lastly", "to start")
 POSE_WORDS = {"standing": "standing", "upright": "standing", "vertical": "standing", "lying": "lying",
               "horizontal": "lying", "fallen": "lying", "leaning": "leaning", "tilted": "leaning", "propped": "leaning"}
 _GOAL_STANDING = re.compile(r"\b(standing|stood|upright|vertical(ly)?|on its head|head[- ]down)\b")
+
+# ---------------------------------------------------------------- normalisation (stress-set fixes, PR #32)
+_NUM_WORDS = {"twelve": "12", "sixteen": "16", "twenty-four": "24", "twenty four": "24", "twenty": "20",
+              "thirty-three": "33", "thirty three": "33", "thirty-six": "36", "thirty six": "36", "thirty": "30"}
+# Words a typo of which should still parse (one transposition / substitution / insertion / deletion away)
+_VOCAB = ("bolt", "bolts", "washer", "washers", "tray", "hole", "holes", "pocket", "pockets", "nearest", "nearer",
+          "closest", "closer", "farther", "further", "furthest", "farthest", "smaller", "smallest", "larger", "largest",
+          "bigger", "biggest", "through", "upright", "standing", "vertically", "middle", "medium", "tiniest", "widest",
+          "narrowest", "matching", "hexagonal", "shorter", "longer", "shortest", "longest", "onto", "over")
+_REAL_WORDS = {"hold", "home", "whole", "role", "pole", "gray", "grey", "boat", "boot", "bold", "hose", "hope", "holy",
+               "washed", "rocket", "locket", "stray", "pray", "both", "lower", "onto", "into", "oven", "ever", "over",
+               "cover", "lover", "tree", "trap", "holds", "poles", "roles", "toward", "towards", "other", "closet",
+               "fathers", "father", "nearly", "hold", "dolt", "thorough", "trough", "wider", "matching", "marching",
+               # common English words one edit from a key word: never "corrected" ("even though the washer ..."
+               # must not become "through the washer")
+               "though", "thought", "tough", "although", "throughout", "dearest", "dearer", "closed", "closes",
+               "close", "lager", "stranding", "muddle", "riddle", "fiddle", "meddle", "watching", "patching",
+               "batching", "catching", "socket", "washes", "masher", "basher", "longed", "shorted", "digger",
+               "wisest", "holed", "boll", "trey", "unto", "hole", "tray", "bolt", "nuts", "bolted", "holds",
+               "sorter", "lighter", "tighter", "packet", "rocked"}
+
+
+def _edit1(a: str, b: str) -> bool:
+    """Damerau-Levenshtein distance exactly 1 (adjacent transposition counts as one)."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        diff = [i for i in range(len(a)) if a[i] != b[i]]
+        if len(diff) == 1:
+            return True
+        return len(diff) == 2 and diff[1] == diff[0] + 1 and a[diff[0]] == b[diff[1]] and a[diff[1]] == b[diff[0]]
+    if len(a) > len(b):
+        a, b = b, a
+    for i in range(len(b)):
+        if b[:i] + b[i + 1:] == a:
+            return True
+    return False
+
+
+def _fix_typo(m: re.Match) -> str:
+    w = m.group(0)
+    if len(w) < 4 or w in _VOCAB or w in _REAL_WORDS:
+        return w
+    hits = [v for v in _VOCAB if len(v) >= 4 and _edit1(w, v)]
+    return hits[0] if len(hits) == 1 else w
+
+
+_SEATN = r"(?:hole|bore|pocket|hex pocket)"
+
+
+def _normalize(text: str) -> str:
+    """Rewrite wording variants into the forms the grammar below parses. Lower case, same meaning:
+    typos in key words ('the blot' -> 'the bolt'), sizes in millimetres or words ('the 16-millimetre nut',
+    'thirty-three mm' -> 'm16', 'm33'), 'M 16' / 'M-16' / 'M30 x 100', 'opening' = hole, 'hex recess / slot /
+    cavity / socket' = hex pocket, 'the hole for the M16 bolt' / "the M16 bolt's hole" -> 'the m16 hole',
+    'the nut marked M30' -> 'the m30 nut', 'second-largest' / 'medium-sized' -> 'middle', 'cover the hole with the
+    washer' -> 'put the washer over the hole', 'over the shank of the bolt' -> 'over the bolt'."""
+    t = (text or "").lower().replace("\u00d7", "x").replace("\u2019", "'")
+    t = re.sub(r"[a-z]+", _fix_typo, t)
+    for w, d in _NUM_WORDS.items():
+        t = re.sub(rf"\b{w}(?=[\s-]*(?:mm|millimet))", d, t)
+    t = re.sub(r"\b(\d{2})\s*-?\s*(?:mm|millimet(?:re|er)s?)\b", r"m\1", t)
+    t = re.sub(r"\bm[\s-](\d{2})\b", r"m\1", t)
+    t = re.sub(r"\b(m\d{2})\s*x\s*(\d{2,3})\b", r"\1x\2", t)
+    t = re.sub(r"\b(m\d{2}(?:x\d+)?)-(?:size|sized)\b", r"\1", t)
+    t = re.sub(r"\bopenings\b", "holes", t)
+    t = re.sub(r"\bopening\b", "hole", t)
+    t = re.sub(r"\b(?:hex|hexagonal|hex-shaped|six-sided|hexagon)\s+(?:recess|cavity|slot|socket|seat|pocket)(e?s?)\b",
+               r"hex pocket\1", t)
+    t = re.sub(r"\bnut (pocket|recess|cavity|slot)\b", "hex pocket", t)
+    t = re.sub(r"\bsecond[- ](?:largest|biggest|smallest)\b", "middle", t)
+    t = re.sub(r"\b(?:medium|middle|mid)(?:[- ]sized?)\b", "middle", t)
+    # seat named by its part: "the (round) hole for the m16 bolt" -> "the m16 hole"; "the m16 bolt's hole"
+    t = re.sub(r"\b((?:(?:vertical|round)\s+)?(?:hole|bore|hex pocket|pocket))\s+(?:meant\s+|made\s+)?for\s+(?:the|an?)\s+"
+               r"(m\d{2})(?:x\d+)?\s+(?:bolt|nut)\b", r"\2 \1", t)
+    t = re.sub(r"\b(m\d{2})(?:x\d+)?\s+(?:bolt|nut)'s\s+((?:(?:vertical|round)\s+)?(?:hole|bore|hex pocket|pocket))",
+               r"\1 \2", t)
+    t = re.sub(r"\b(bolt|nut|washer)\s+(?:marked|labelled|labeled|sized)\s+(m\d{2}(?:x\d+)?)\b", r"\2 \1", t)
+    t = re.sub(r"\bcover\s+(the\s+[^,.;]*?(?:hole|bore))\s+with\s+(the\s+[^,.;]*?washer)\b", r"put \2 over \1", t)
+    t = re.sub(r"\b(over|onto|on|around)\s+(?:the\s+)?(?:shank|top|stem)\s+of\s+", r"\1 ", t)
+    return t
+
+
+# Decoy / avoid tails: a part named here must get no goal (a decoy in a goal seat zeroes the repetition)
+_AVOID = [
+    re.compile(r"\b(?:do not|don't|dont|never)\s+(?:move|use|touch|pick up|grab|disturb|place|put|insert|lift)\b[^.;]*"),
+    re.compile(r"\b(?:leave|leaving|keep|keeping)\s+(the\s[^.;]*?)\s+(?:where it is|alone|untouched|in place|as it is|"
+               r"on the table|out of [^.;,]*|where it was)"),
+    re.compile(r"\b(?:ignore|ignoring|avoid|avoiding|except|excluding|apart from)\s+[^.;]*"),
+    re.compile(r"(?:,|\bbut|\band)\s+not\s+the\b[^.;,]*"),
+    re.compile(r"\bmake sure\s+(the\s[^.;]*?)\s+(?:does not|doesn't|do not|don't|never|stays|remains)\b"),
+    re.compile(r"(?:^|[.;:!]\s*)(the\s[^.;:]*?)\s+(?:is a decoy|is a distractor|is not needed|is not used|isn't needed|"
+               r"stays where it is|stays put|remains where it is|should stay|must stay|stays on the table)"),
+]
+
+
+def _avoid_spans(t: str) -> list[tuple[int, int]]:
+    spans = []
+    for rx in _AVOID:
+        for m in rx.finditer(t):
+            spans.append(m.span(1) if m.groups() else m.span())
+    return spans
 
 
 @dataclass
@@ -80,6 +186,7 @@ class _Mention:
     pose: str | None = None              # current pose named as a modifier: "the standing bolt"
     goal_pose: str = ""                  # pose asked for at the destination: "stand the bolt on its head in the tray"
     count: int | None = None             # "both bolts" = 2, "all three nuts" = 3
+    avoid: bool = False                  # named in a decoy tail ("leave the M24 bolt where it is"): no goal
 
 
 def _size(kit: str) -> int:
@@ -148,7 +255,7 @@ def _parse_mentions(text: str) -> list[_Mention]:
         mm = re.search(r"\b(\d{2})\s*-?\s*mm\b", pre[-20:])          # "the 30 mm nut", "a 16-mm bolt"
         if mm and mt.size is None and int(mm.group(1)) in SIZE_OF.values():
             mt.size = int(mm.group(1))
-        if re.search(r"\b(middle|medium|mid)(-sized|-size)?\b", pre[-25:]) and mt.rel_size is None:
+        if re.search(r"\b(middle|medium|mid)(-sized|-size)?\b", " ".join(words)) and mt.rel_size is None:
             mt.rel_size = "mid"
         pm = re.match(r"\s*(?:that is |which is |)(nearer|nearest|closer|closest|farther|farthest|further|furthest)"
                       r" (?:to |from )?(?:the )?(tray|robot|fixture|arm|block)", post)
@@ -163,6 +270,9 @@ def _parse_mentions(text: str) -> list[_Mention]:
         if sm and mt.size is None:
             mt.size = SIZE_OF.get(sm.group(1))
         out.append(mt)
+    spans = _avoid_spans(t)
+    for mt in out:
+        mt.avoid = any(a <= mt.start < b for a, b in spans)
     # drop mentions that are destinations of a stacking relation ("onto the bolt"): handled in _attach_destinations
     return out
 
@@ -171,9 +281,11 @@ def _attach_destinations(text: str, mentions: list[_Mention]) -> list[_Mention]:
     t = " " + text.lower().replace(",", " , ").replace(".", " . ") + " "
     keep: list[_Mention] = []
     for i, m in enumerate(mentions):
+        if m.avoid:
+            continue                             # a decoy tail: neither a part to move nor a relation base
         # a mention right after "on/onto/over/through" is the base of a relation, not a part to move
         before = t[max(0, m.start - 30):m.start]
-        rel = re.search(r"\b(on top of|onto|on|over|around|through|into)\s+(?:the\s+|a\s+)?(?:\w+\s+){0,3}$", before)
+        rel = re.search(r"\b(on top of|onto|on|over|around|through|into)\s+(?:the\s+|a\s+)?(?:[\w'-]+\s+){0,3}$", before)
         if rel and keep and rel.group(1) in ("on top of", "onto", "on", "over", "around"):
             base = keep[-1]
             if base.dest is None:
@@ -188,17 +300,17 @@ def _attach_destinations(text: str, mentions: list[_Mention]) -> list[_Mention]:
             # "the bolt through the washer into the M30 hole": the hole comes after the washer
             nxt = mentions[i + 1].start if i + 1 < len(mentions) else len(t)
             seg = t[m.end:nxt]
-            ms = re.search(r"\b(m\d+)\s+(hole|bore)", seg)
+            ms = re.search(r"\b(m\d+)\s+" + _ADJ + r"(hole|bore)", seg)
             if ms and base.dest_size is None:
                 base.dest_size = SIZE_OF.get(ms.group(1))
-            sup = re.search(r"\b(\w+)\s+(?:hole|bore)", seg)
-            if sup and base.dest_rel is None and sup.group(1) in SMALL + LARGE:
-                base.dest_rel = "small" if sup.group(1) in SMALL else "large"
+            sup = re.search(r"\b(\w+)\s+" + _SEAT_ADJ + r"(?:hole|bore)", seg)
+            if sup and base.dest_rel is None and sup.group(1) in SMALL + LARGE + MID:
+                base.dest_rel = _rel_of(sup.group(1))
             continue
         nxt = mentions[i + 1].start if i + 1 < len(mentions) else len(t)
         seg = t[m.end:nxt]
         if m.dest is None:
-            ms = re.search(r"\b(m\d+)\s+(hole|bore|pocket|hex)", seg)
+            ms = re.search(r"\b(m\d+)\s+" + _ADJ + r"(hole|bore|pocket|hex)", seg)
             if re.search(r"\b(tray|bin|box|container|basket|dish)\b", seg):
                 m.dest = "tray"
             elif re.search(r"\b(hex|pocket)", seg):
@@ -212,17 +324,31 @@ def _attach_destinations(text: str, mentions: list[_Mention]) -> list[_Mention]:
             lead = t[max(0, m.start - 30):m.start]
             if m.kind == "bolt" and m.dest == "tray" and (_GOAL_STANDING.search(seg) or re.search(r"\bstand\s+(?:\w+\s+){0,3}$", lead)):
                 m.goal_pose = "standing"
-            sup = re.search(r"\b(\w+)\s+(?:hole|bore|hex pocket|pocket)", seg)
-            if sup and sup.group(1) in SMALL:
-                m.dest_rel = "small"
-            elif sup and sup.group(1) in LARGE:
-                m.dest_rel = "large"
+            sup = re.search(r"\b(\w+)\s+" + _SEAT_ADJ + r"(?:hole|bore|hex pocket|pocket)", seg)
+            if sup and sup.group(1) in SMALL + LARGE + MID:
+                m.dest_rel = _rel_of(sup.group(1))
         keep.append(m)
     # "Insert the X and the Y into their holes": share a trailing destination backwards
     for i in range(len(keep) - 2, -1, -1):
         if keep[i].dest is None and keep[i + 1].dest in ("hole", "pocket", "tray"):
-            keep[i].dest = "hole" if keep[i].kind == "bolt" else ("pocket" if keep[i].kind == "nut" else keep[i + 1].dest)
+            if keep[i + 1].dest == "tray":       # "Place the bolt and the washer in the tray"
+                keep[i].dest = "tray"
+            else:
+                keep[i].dest = "hole" if keep[i].kind == "bolt" else ("pocket" if keep[i].kind == "nut" else keep[i + 1].dest)
     return keep
+
+
+_ADJ = r"(?:(?!bolt|nut|washer)[\w-]+\s+){0,2}?"     # after a size: "the m24 round hole"
+_SEAT_ADJ = r"(?:(?:round|vertical|circular|hexagonal|hex-shaped|fixture's|fixture)\s+)?"   # "the largest vertical hole"
+
+
+def _rel_of(word: str) -> str:
+    return "small" if word in SMALL else "large" if word in LARGE else "mid"
+
+
+def _rank_pick(keys: list[str], rel: str) -> str:
+    """'small' / 'mid' / 'large' among seat ids sorted by size."""
+    return keys[0] if rel == "small" else keys[-1] if rel == "large" else keys[len(keys) // 2]
 
 
 def _candidates(parts: list[dict], m: _Mention, used: set[int]) -> list[int]:
@@ -251,13 +377,20 @@ def _pick(parts: list[dict], idx: list[int], m: _Mention, seats: dict) -> int | 
     if not idx:
         return None
     if m.rel_size:
-        sizes = [_size(parts[i].get("kit", "")) for i in idx]
+        # rank among every visible part of the kind, not only the unused ones: in "the smallest bolt in the tray
+        # and the medium bolt in its hole" the medium bolt is the middle of all three
+        every = _candidates(parts, m, set())
+        sizes = sorted({_size(parts[i].get("kit", "")) for i in every} | {_size(parts[i].get("kit", "")) for i in idx})
         if m.rel_size == "mid":
-            u = sorted(set(sizes))
-            target = u[len(u) // 2]
+            target = sizes[len(sizes) // 2]
         else:
-            target = min(sizes) if m.rel_size == "small" else max(sizes)
-        idx = [i for i, s in zip(idx, sizes) if s == target]
+            target = sizes[0] if m.rel_size == "small" else sizes[-1]
+        hit = [i for i in idx if _size(parts[i].get("kit", "")) == target]
+        if not hit:                              # the ranked part is taken: fall back to the rank among the rest
+            ss = [_size(parts[i].get("kit", "")) for i in idx]
+            target = sorted(set(ss))[len(set(ss)) // 2] if m.rel_size == "mid" else (min(ss) if m.rel_size == "small" else max(ss))
+            hit = [i for i in idx if _size(parts[i].get("kit", "")) == target]
+        idx = hit
     ref = None
     if m.near or m.far:
         key = m.near or m.far
@@ -292,12 +425,23 @@ def _seat_for(m: _Mention, part: dict, seats: dict) -> str | None:
 
 
 def plan(instruction: str, parts: list[dict], seats: dict) -> Plan:
-    text = instruction or ""
+    text = _normalize(instruction or "")
     low = " " + text.lower() + " "
-    mentions = _attach_destinations(text, _parse_mentions(text))
+    raw = _parse_mentions(text)
+    mentions = _attach_destinations(text, raw)
     out = Plan(ordered=any(w in low for w in ORDER_WORDS))
     used: set[int] = set()
     chosen: list[tuple[_Mention, int]] = []
+    # decoy tails first: the part they name is never a goal part ("the other bolt" names whatever is left over)
+    for m in raw:
+        if m.avoid and not m.other:
+            specific = m.size is not None or m.rel_size or m.near or m.far or m.pose
+            if not specific and any(x.kind == m.kind and not x.avoid for x in raw):
+                continue                         # "leave the bolt on the left": a reference we can't resolve
+            i = _pick(parts, _candidates(parts, m, used), m, seats)
+            if i is not None:
+                used.add(i)
+                out.notes.append(f"avoid part {i} ('{m.text}')")
     for m in mentions:
         if m.every:
             idx = _candidates(parts, m, used)
@@ -341,7 +485,7 @@ def plan(instruction: str, parts: list[dict], seats: dict) -> Plan:
             pre = "bore_" if m.dest in ("over_hole", "hole") else "hex_"
             ss = sorted((k for k in seats if k.startswith(pre)), key=lambda k: int(k.split("_m")[1]))
             if ss:
-                sid = ss[0] if m.dest_rel == "small" else ss[-1]
+                sid = _rank_pick(ss, m.dest_rel)
                 dest = f"over:{sid}" if m.dest == "over_hole" else sid
         elif m.dest == "over_hole" and not m.dest_size:
             # "over the hole" without a size: the hole the instruction's bolt (if any) goes to, else the largest
@@ -381,7 +525,7 @@ def _bore_for(m: _Mention, part: dict, seats: dict) -> str | None:
         return sid if sid in seats else None
     if m.dest_rel:
         ss = sorted((k for k in seats if k.startswith("bore_")), key=lambda k: int(k.split("_m")[1]))
-        return (ss[0] if m.dest_rel == "small" else ss[-1]) if ss else None
+        return _rank_pick(ss, m.dest_rel) if ss else None
     sid = f"bore_m{_size(part.get('kit', ''))}"
     return sid if sid in seats else None
 

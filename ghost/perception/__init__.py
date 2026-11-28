@@ -712,7 +712,10 @@ class CellPerceptionSource:
     labels only: poses, sizes and goals all still come from perception. Hints are translated back."""
 
     def __init__(self, cell, refresh: int = 60, jpeg_quality: int = 90):
-        from rc.common.types import obs_to_envelope
+        try:            # sim only (dev/eval harness); guarded so the judge-time copy never needs the monorepo
+            from rc.common.types import obs_to_envelope
+        except ImportError as exc:
+            raise RuntimeError("CellPerceptionSource needs the repo's rc.common (simulator harness only)") from exc
         self.cell = cell
         self.est = Estimator(refresh=refresh)
         self._env = obs_to_envelope

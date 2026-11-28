@@ -54,7 +54,7 @@ PROFILES: dict[str, dict] = {
         # printed fixture rgba (0.27, 0.79, 0.95): bright cyan on a dark wood table (new engine 8eda78f renders:
         # fixture B-R +130..+165, lum 150-190; table B-R -10..-15, lum 50-70; grey parts B-R ~0, lum 105-130)
         "fixture_colour": "cyan",
-        # event pack f864e36: bracket, wrist camera and 2F-140 clocked Rz(7*pi/8) about tool0 +z (embodiment.py
+        # real cell: bracket, wrist camera and 2F-140 clocked Rz(7*pi/8) about tool0 +z (embodiment.py
         # TOOL_MOUNT_YAW), and the engine's START_POSE
         "tool_mount_yaw_deg": 157.5,
         "home_q": [-2.932028, -1.278959, -2.076159, -1.365526, 1.570474, 0.615173307],

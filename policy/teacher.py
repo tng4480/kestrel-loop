@@ -15,6 +15,7 @@ import os
 import sys
 import time
 import traceback
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -30,8 +31,13 @@ if str(HERE / "rc_sdk") not in sys.path:
     sys.path.append(str(HERE / "rc_sdk"))
 from rc_sdk.policy import Policy  # noqa: E402
 
-MAX_JOINT_DELTA = (0.10472, 0.10472, 0.15708, 0.15708, 0.15708, 0.15708)
+MAX_JOINT_DELTA = (0.05,) * 6     # schema v3 action boundary: 0.05 rad per step on every joint
 DEBUG = os.environ.get("RC_TEACHER_DEBUG") == "1"
+# Per-episode compute guards. The judge allows 90 s of /act time per episode (transport included, ~23 ms a call:
+# up to ~28 s over 1200 calls). Past EP_LEAN_S of our own compute, perception is skipped (the teacher runs on the
+# last state); past EP_HOLD_S the policy only holds still, so the episode can never run out of /act budget.
+EP_LEAN_S = float(os.environ.get("RC_TEACHER_LEAN_S", "35"))
+EP_HOLD_S = float(os.environ.get("RC_TEACHER_HOLD_S", "50"))
 
 
 def weights_dir() -> Path:
@@ -46,7 +52,9 @@ class TeacherPolicy(Policy):
         self.state = None
         self.ctrl = None
         self.errors = 0
-        self.act_times: list[float] = []
+        self.act_times: deque = deque(maxlen=4096)    # bounded: the server lives across many episodes
+        self.ep_compute = 0.0           # this episode's act() seconds (the judge's /act budget is 90 s per episode)
+        self.lean = False               # over EP_LEAN_S: skip perception, keep the last state
         self._goals, self._ordered, self.plan_notes = None, False, []
 
     def load(self) -> None:
@@ -89,11 +97,26 @@ class TeacherPolicy(Policy):
         return {"type": "joint_delta", "values": vals, "gripper": max(0.0, min(1.0, g))}
 
     def act(self, obs: dict[str, Any]) -> dict[str, Any]:
+        """Never raises, whatever happens inside: an exception escaping the server's handler thread (even a
+        BaseException such as SystemExit) closes the connection without a response, which the judge counts as
+        `policy_timeout`. Any failure answers with a hold (zero delta, last gripper command)."""
         t0 = time.perf_counter()
         try:
             return self._act(obs)
+        except BaseException:  # noqa: BLE001
+            self.errors += 1
+            if DEBUG:
+                traceback.print_exc()
+            g = 1.0
+            try:
+                g = float(self.view.grip_cmd) if self.view is not None and self.ctrl is not None else 1.0
+            except BaseException:  # noqa: BLE001
+                pass
+            return self._wire(np.zeros(6), g)
         finally:
-            self.act_times.append(time.perf_counter() - t0)
+            dt = time.perf_counter() - t0
+            self.act_times.append(dt)
+            self.ep_compute += dt
 
     def _act(self, obs: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(obs, dict):
@@ -111,15 +134,30 @@ class TeacherPolicy(Policy):
             self.state = None
             self.ctrl = None
             self._goals, self._ordered, self.plan_notes = None, False, []
+            self.ep_compute, self.lean = 0.0, False
         else:
             self.view.update(proprio)
         dq, grip = np.zeros(6), self.view.grip_cmd if self.ctrl is not None else 1.0
+        if self.ctrl is not None and self.ep_compute > EP_HOLD_S:     # out of compute: hold, keep the grip
+            dq, grip = self.view.commit(dq, grip)
+            action = self._wire(dq, grip)
+            self._last = (key, action)
+            return action
+        if not self.lean and self.ep_compute > EP_LEAN_S:
+            self.lean = True
+            print(f"[teacher] episode compute {self.ep_compute:.1f} s: perception off for the rest", flush=True)
         try:
-            self.state = self._perception.estimate(obs, self.state)
+            if not (self.lean and self.state is not None):
+                self.state = self._perception.estimate(obs, self.state)
             if self.state is not None and not getattr(self.state, "goals", None):
                 if self._goals is None:
                     self._plan(obs)
                 self.state.goals, self.state.ordered = list(self._goals or []), self._ordered
+            if self.ctrl is not None and self.state is not None and getattr(self.state, "goals", None) and \
+                    not getattr(self.ctrl.teacher, "_goals_at_start", True):
+                # the controller started on an empty plan (the teacher fixes its goal list on the first step and
+                # would park forever): goals exist now, so start it again
+                self.ctrl = None
             if self.ctrl is None and self._make_controller is not None and self.state is not None:
                 self.ctrl = self._make_controller(self.view, self.state,
                                                   hint_fn=getattr(self._perception, "hint", None))

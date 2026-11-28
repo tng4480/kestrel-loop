@@ -241,7 +241,7 @@ _R_TOOL0 = _R_FLANGE @ quat_to_mat(np.array([0.5, 0.5, 0.5, 0.5]))
 _P_SITE_IN_TOOL0 = np.array([0.0, 0.0, TOOL0_TO_SITE_Z], dtype=np.float64)
 _R_SITE_IN_TOOL0 = quat_to_mat(np.array([0.7071, 0.0, 0.0, -0.7071]))
 # The tool assembly (bracket, wrist camera, gripper) is clocked about tool0 +z by the cell's TOOL_MOUNT_YAW
-# (7*pi/8 in the event pack f864e36, 0 before): site, camera and housing offsets are in that tool_mount frame.
+# (7*pi/8 on the real cell, 0 before): site, camera and housing offsets are in that tool_mount frame.
 _R_MOUNT = np.array([[math.cos(TOOL_MOUNT_YAW), -math.sin(TOOL_MOUNT_YAW), 0.0],
                      [math.sin(TOOL_MOUNT_YAW), math.cos(TOOL_MOUNT_YAW), 0.0], [0.0, 0.0, 1.0]])
 

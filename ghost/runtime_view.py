@@ -25,11 +25,18 @@ from typing import Any
 import numpy as np
 
 from .arm import JOINT_HI, JOINT_LO, STEP_LIMIT, calib
+from .fastener_safety import govern
 from .kin import HOME_Q, fk_pose, forward_kinematics, jacobian, quat_to_mat
 
 RESYNC_RAD = 1.5     # only a gross mismatch (a lost step cannot be seen otherwise: joint_pos lags the command by design)
 SPEED_LIMIT = 1.5     # m/s, TCP (gripperframe) and elbow (forearm_link origin): engine arm_limits.scale_step
 CONTROL_DT = 0.05
+# Backstop of the teacher's safety governor (fastener_teacher._emit, TeacherConfig.flange_vmax 0.50 / box_margin
+# 0.01): any step that reaches commit() is governed again with a slightly looser envelope, so it only acts on a step
+# that bypassed the teacher. The engine protective-stops at 0.6 m/s flange speed (contestants/SAFETY.md).
+BACKSTOP_VMAX = 0.53
+BACKSTOP_BOX_MARGIN = 0.005
+BACKSTOP_JOINT_MARGIN_DEG = 1.0
 
 
 def speed_scale(start: np.ndarray, dq: np.ndarray) -> float:
@@ -93,6 +100,7 @@ class RuntimeView:
         dq = np.clip(np.nan_to_num(np.asarray(dq, float)), -lim, lim)
         q_new = np.clip(self.q_cmd + dq, JOINT_LO, JOINT_HI)
         dq = q_new - self.q_cmd
+        dq = govern(self.q_cmd, dq, BACKSTOP_VMAX, BACKSTOP_BOX_MARGIN, BACKSTOP_JOINT_MARGIN_DEG, lim)
         k = speed_scale(self.q_cmd, dq)
         if k < 1.0:
             # Send the scaled step ourselves, so the engine applies exactly what we track.
