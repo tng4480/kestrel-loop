@@ -149,10 +149,30 @@ def contact_excess(q0: np.ndarray, q_live: np.ndarray, dq_prev: np.ndarray) -> f
     return float(np.max(np.abs(np.asarray(q0, float) - q_live) - 2.2 * np.abs(np.asarray(dq_prev, float))))
 
 
+# Servo time constants (s) of the engine's arm joints, kv / kp (rc_engine/embodiment.py ARM_KP, ARM_KV): an error the
+# servo has stored against a contact closes at about error / tau once the contact lets go.
+SERVO_TAU = np.array([237.0 / 2000.0, 232.0 / 2000.0, 105.0 / 2000.0, 13.0 / 500.0, 11.0 / 500.0, 10.0 / 500.0])
+
+
+def snap_speed(q0: np.ndarray, q_live: np.ndarray, dq_prev: np.ndarray) -> float:
+    """Flange speed (m/s) the servo error stored beyond the normal lag would add if the contact holding the arm back
+    let go now: |J_tool0(q_live) (excess / tau)|, excess = how far each joint trails the command beyond the lag of
+    the recent steps (`dq_prev`, per joint the largest |step| over the last few steps)."""
+    q_live = np.asarray(q_live, float)
+    e = np.asarray(q0, float) - q_live
+    ex = np.sign(e) * np.maximum(0.0, np.abs(e) - 2.2 * np.abs(np.asarray(dq_prev, float)))
+    if not np.any(ex):
+        return 0.0
+    pts, axes = chain(q_live)
+    J = point_jacobians(pts, axes)[6]
+    return float(np.linalg.norm(J @ (ex / SERVO_TAU)))
+
+
 def govern(q0: np.ndarray, dq: np.ndarray, vmax: float = 0.50, box_margin: float = 0.01,
            joint_margin_deg: float = 2.0, step_max: np.ndarray | float | None = None,
            near_band: float = 0.03, vmax_near: float = 0.12, q_live: np.ndarray | None = None,
-           dq_prev: np.ndarray | None = None, snap_tol: float = 0.08) -> np.ndarray:
+           dq_prev: np.ndarray | None = None, snap_tol: float = 0.08, snap_v: float = 0.30,
+           stop_v: float = 0.55) -> np.ndarray:
     """The safe version of the joint step dq from the commanded target q0 (see the module docstring).
     `step_max`: per-joint step bound to respect after the barrier projection (common scale).
     Within `near_band` of the margin the flange speed cap falls linearly to `vmax_near`: the live arm trails the
@@ -165,7 +185,11 @@ def govern(q0: np.ndarray, dq: np.ndarray, vmax: float = 0.50, box_margin: float
     `dq_prev` (per joint, the largest |step| sent over the last few steps) with `q_live`: the servo trails a moving
     command by about two steps (0.1 s lookahead); a joint further than `snap_tol` beyond that is held back by a contact, and when the contact lets go
     the stored error snaps the flange well past 0.6 m/s (cov_bolt_m16_tray s720: J5 0.25 rad behind a still
-    command, 1.2 m/s on release). The command then steps halfway back toward the live pose."""
+    command, 1.2 m/s on release). The command then steps halfway back toward the live pose. The same happens when
+    the stored error's `snap_speed` is over `snap_v` (big joints: a gripped tilted M24 pressed into a contact,
+    v4_01_tray_bolt_m24x70 s800 wide profile, J2-J4 0.05-0.08 rad behind, 0.63-0.70 m/s on release under a
+    0.15 m/s command), and the speed cap is lowered to `stop_v` - the snap speed left after the step, so command
+    and snap together stay under the engine's 0.6 m/s."""
     q0 = np.asarray(q0, float)
     dq = np.nan_to_num(np.asarray(dq, float))
     jm = math.radians(joint_margin_deg)
@@ -173,7 +197,8 @@ def govern(q0: np.ndarray, dq: np.ndarray, vmax: float = 0.50, box_margin: float
         q_live = np.asarray(q_live, float)
         if violation(q_live, 0.5 * box_margin, 0.5 * jm) is not None:
             dq = q_live - q0
-        elif dq_prev is not None and snap_tol > 0 and contact_excess(q0, q_live, dq_prev) > snap_tol:
+        elif dq_prev is not None and ((snap_tol > 0 and contact_excess(q0, q_live, dq_prev) > snap_tol)
+                                      or (snap_v > 0 and snap_speed(q0, q_live, dq_prev) > snap_v)):
             dq = 0.5 * (q_live - q0)
     dq = _joint_guard(q0, _barrier(q0, _joint_guard(q0, dq, jm), box_margin), jm)
     if step_max is not None:
@@ -188,6 +213,8 @@ def govern(q0: np.ndarray, dq: np.ndarray, vmax: float = 0.50, box_margin: float
             lo, hi = (mid, hi) if violation(q0 + mid * dq, 0.5 * box_margin, 0.5 * jm) is None else (lo, mid)
         dq = lo * dq
     if vmax > 0:
+        if q_live is not None and dq_prev is not None and snap_v > 0:
+            vmax = min(vmax, max(0.05, stop_v - snap_speed(q0 + dq, q_live, dq_prev)))
         if near_band > 0:
             h = min(plane_clearance(q0), plane_clearance(q0 + dq)) - box_margin
             if h < near_band:

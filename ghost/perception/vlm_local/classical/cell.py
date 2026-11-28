@@ -60,7 +60,8 @@ PROFILES: dict[str, dict] = {
         "home_q": [-2.932028, -1.278959, -2.076159, -1.365526, 1.570474, 0.615173307],
         # step-0 palm position in the observation frame at the engine's START_POSE (pack 8eda78f), and the seat-rim
         # biases of that wrist view (world xy, metres; tools/diag_seat_refine.py --calib-out, seeds 0-14): the
-        # strongest rim edge is partly an inner wall or floor, so it sits toward the robot (-x) in this view
+        # strongest rim edge is partly an inner wall or floor, so it sits toward the robot (-x) in this view.
+        # STALE since the 157.5 deg tool mount: rim refinement is off by default (RC_SEAT_RIMS=1 to use it)
         "home_ee_obs": [0.5254, -0.0662, 0.3973],
         "seat_rim_bias": {"bore_m16": [-0.0013, -0.0017], "bore_m24": [-0.0044, -0.0017], "bore_m30": [-0.0031, -0.0001],
                           "hex_m24": [-0.0030, 0.0005], "hex_m30": [-0.0071, 0.0002], "hex_m36": [-0.0062, 0.0004]},

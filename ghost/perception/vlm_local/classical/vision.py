@@ -2229,7 +2229,10 @@ def _wrist_fixture_hint(obs: dict[str, Any]) -> dict[str, Any] | None:
             return None
         # Refine every seat on its mouth rim (the keypoints are 2-8 px off; the camera is exact), remove the home
         # view's rim bias, and fit the fixture rigidly to the refined seats: worst seat 7.3 -> 1.0 mm (held-out seeds)
-        if os.environ.get("RC_SEAT_RIMS", "1") != "0":
+        # Rim refinement is OFF by default since the tool mount turned 157.5 deg: its per-seat
+        # biases were calibrated on the old wrist view and added ~5 mm (fixture 5.0 -> 1.6 mm with it off, det_real_v3,
+        # seeds 0-19); recalibrated biases don't beat plain keypoints (worst seat 2.0 vs 1.8 mm, p90 4.7 vs 2.8 mm).
+        if os.environ.get("RC_SEAT_RIMS", "0") != "0":
             _s0, meta = _seats_from_fixture_pose(float(r["fixture_position"][0]), float(r["fixture_position"][1]),
                                                  float(r["fixture_yaw"]))
             G = _grad_mag(img)
