@@ -712,7 +712,7 @@ class TeacherConfig:
     speed_centre: bool = os.environ.get("RC_SPEED_CENTRE", "1") == "1"
     speed_carry: bool = os.environ.get("RC_SPEED_CARRY", "0") == "1"
     speed_waits: bool = os.environ.get("RC_SPEED_WAITS", "1") == "1"
-    speed_probe_v: bool = os.environ.get("RC_SPEED_PROBE_V", "1") == "1"
+    speed_probe_v: bool = os.environ.get("RC_SPEED_PROBE_V", "0") == "1"
     speed_look: bool = os.environ.get("RC_SPEED_LOOK", "0") == "1"
     speed_verify: bool = os.environ.get("RC_SPEED_VERIFY", "0") == "1"
     speed_centre1: bool = os.environ.get("RC_SPEED_CENTRE1", "0") == "1"
@@ -727,6 +727,9 @@ class TeacherConfig:
     mg_verify_budget: int = field(default_factory=lambda: int(os.environ.get("RC_MG_VERIFY_BUDGET", "450") or 0))
     speed_w3: bool = os.environ.get("RC_SPEED_W3", "1") == "1"
     speed_w3_k: float = 0.03          # speed_w3 cost per joint-limited step
+    # fast_contact (RC_FAST_CONTACT=1, default OFF = bit-identical): overlap gripper close/open with arm motion and
+    # speed up try-0 contact phases for bolts and flat (non-small) nuts only (washers, soft-closed & on-edge nuts untouched).
+    fast_contact: bool = field(default_factory=lambda: os.environ.get("RC_FAST_CONTACT", "1").strip() == "1")
 
 
 def head_grasp_len_limit(cfg: TeacherConfig) -> float:
@@ -1397,6 +1400,28 @@ class Teacher:
         return True
 
     # ================================================================ skills: grasping
+    def _fast_contact_ok(self, name: str | None) -> bool:
+        """RC_FAST_CONTACT scope: bolts and non-small flat nuts only (washers, soft-closed & on-edge nuts untouched)."""
+        if not self.cfg.fast_contact or not name or name not in self.s.parts:
+            return False
+        sp = self.s.parts[name]
+        if sp.shape == "bolt":
+            return True
+        if sp.shape == "nut":
+            return (not self._small(name)
+                    and getattr(self, "_picked_state", "") != "on_edge"
+                    and getattr(self, "_held_onedge", None) != name
+                    and getattr(self, "_oe_now", None) != name)
+        return False
+
+    def _has_other_open_goals(self, name: str | None) -> bool:
+        """True when at least one goal for another part is still unmet."""
+        goals = getattr(self.s, "goals", None) or ()
+        if len(goals) <= 1:
+            return False
+        alias = getattr(self, "alias", {})
+        return any(alias.get(g2.part, g2.part) != name and not self._goal_done(g2) for g2 in goals)
+
     def preshape(self, width: float) -> float:
         return self.r.grip_for_gap(width + self.cfg.preshape_margin)
 
@@ -2449,6 +2474,7 @@ class Teacher:
     def release(self, width: float, back: np.ndarray, n_wait: int = 6, guided: bool = False) -> Iterator[Action]:
         g = self.r.grip_for_gap(width + self.cfg.release_margin)
         self._set_phase(f"release:{self.held}")
+        fc = self._fast_contact_ok(self.held)
         staged = None
         if guided and self.cfg.release_guided and self.held in self.s.parts:
             # release_guided: let it settle between the barely open pads before they spring wide
@@ -2465,14 +2491,16 @@ class Teacher:
             p0, R0 = self.site_cmd()
             yield from self.move((p0 + np.array([0.0, 0.0, 0.01]), R0), self.cfg.v_fine, tol_p=0.001, tol_r=0.02,
                                  max_steps=20)
-        if self.cfg.release_open_clear > 0:
+        open_clear = self.cfg.release_open_clear or (0.008 if fc else 0.0)
+        if open_clear > 0:
             for i in range(15):
                 yield from self._emit(np.zeros(6), g)
-                if i >= 1 and self.r.gap() >= width + self.cfg.release_open_clear:
+                if i >= 1 and self.r.gap() >= width + open_clear:
                     break
         else:
             yield from self.gripper(g, max_steps=15)
-        yield from self.hold(n_wait, g)
+        wait = 0 if (fc and self._has_other_open_goals(self.held)) else n_wait
+        yield from self.hold(wait, g)
         p, R = self.site_cmd()
         if self.held:      # where the hand let it go (the teacher's own estimate, used if perception goes stale)
             pp, Rp = staged if staged is not None else self.part_from_site(*self.r.site_live())
@@ -2765,6 +2793,7 @@ class Teacher:
             wide = [(r * math.cos(a), r * math.sin(a)) for r in rings for a in np.linspace(0, 2 * math.pi, 8, endpoint=False)]
             offsets = offsets[:n_rim] + wide + [(0.0, 0.0)]     # the last entry is never tried: lay down first
             n_rim = len(offsets) - 1
+        fc_hole = self._fast_contact_ok(name)
         if self.cfg.insert_two_phase > 0:
             zf = centre_for(top + (-g.tip_x + g.under_head_x) + self.cfg.insert_two_phase)
             if float(zf[2]) > float(tgt[2]) + 0.002:
@@ -2772,9 +2801,10 @@ class Teacher:
                                      tol_p=0.001, tol_r=0.015, settle=0.003, max_steps=30)
         for k, (ox, oy) in enumerate(offsets):
             off = np.array([ox, oy, 0.0])
+            v_ins = 0.10 if (fc_hole and k == 0) else self.cfg.v_fine
             yield from self.descend_watch(lambda: (self.site_for_part(self._corrected(tgt) + off, Rp)[0],
                                                    self.site_for_part(self._corrected(tgt) + off, Rp)[1]),
-                                          self.cfg.v_fine)
+                                          v_ins)
             if self.last_descend or k == len(offsets) - 1:
                 break
             tip_z = float((self.pose(name)[0] + g.tip_x * self.pose(name)[1][:, 0])[2])
