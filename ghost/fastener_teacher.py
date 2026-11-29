@@ -510,7 +510,7 @@ class TeacherConfig:
     staged_release: bool = False    # washers and nuts under 20 mm: crack the pads open, rise 1 cm, then open fully
     staged_crack: float = 0.003     # ... pad gap over the part width for the first opening (m)
     # washer forms on a camera source (issue #155; all off = the code path is unchanged)
-    wob_tip_look: bool = False  # stack-11: off (SUB28 hidden 3 65.67 vs SUB23 70.02 with it off).  was on: on: the step-0 side-camera depth of a standing bolt can be ~3 cm off (cov3 s2214002 truth: 28 mm); the close look finds it within 2 mm  # washer onto a standing bolt, camera: an empty-hand wrist look at the standing bolt
+    wob_tip_look: bool = True  # on: the step-0 side-camera depth of a standing bolt can be ~3 cm off (cov3 s2214002 truth: 28 mm); the close look finds it within 2 mm  # washer onto a standing bolt, camera: an empty-hand wrist look at the standing bolt
                                 # before the washer pick (with the washer held it hides the tip); the placement aims at
                                 # that look's axis while later estimates stay within wob_look_keep of it, and skips the
                                 # in-hand look over the tip
@@ -702,6 +702,8 @@ class TeacherConfig:
     #   speed_waits  after a bolt / nut placement: hold 2 steps (was 6) before the lift (washers keep 6)
     #   speed_probe_v probe slides at 2x probe_v (2 mm/step); the contact lag / stall tests are unchanged
     #   speed_centre1 one centre squeeze for a nut to a pocket (was centre_nut = 2; the pocket probe centres it after)
+    #   speed_w3     orient_part (place / carry heading): add the joint-step time of the move (slowest joint at its
+    #                per-step limit; wrist 3 was the binding joint on ~25% of b&n steps) and a 0.6 rad wrist-3 margin
     #   speed_look   camera hover look before a grasp: 6 steps (was 12)
     #   speed_verify no verify look after a placement whose touch probe found the seat's walls in this placement
     #                (the part is between them; the probe already set its fixture offset)
@@ -722,6 +724,8 @@ class TeacherConfig:
     # unconditional skip (0) cut 9 steps/pair but lost quality (the verify look also refreshes the fixture / seat
     # estimates the next goals insert against): 48 multi pairs -0.41 [-0.94,+0.12]
     mg_verify_budget: int = field(default_factory=lambda: int(os.environ.get("RC_MG_VERIFY_BUDGET", "450") or 0))
+    speed_w3: bool = os.environ.get("RC_SPEED_W3", "1") == "1"
+    speed_w3_k: float = 0.03          # speed_w3 cost per joint-limited step
 
 
 def head_grasp_len_limit(cfg: TeacherConfig) -> float:
@@ -1309,6 +1313,14 @@ class Teacher:
                     cost = 3.0 * zc + 0.15 * float(np.sum(w * np.abs(q - q_cur))) + 2.0 * max(0.0, abs(q[2]) - 2.4)
                     if self.cfg.orient_time_w > 0:
                         cost += self.cfg.orient_time_w * float(np.max(np.abs(q - q_cur)))
+                    if self.cfg.speed_w3:
+                        # speed_w3: the move is as long as its slowest joint at the per-step limit (wrist 3 turns of
+                        # pi cost ~20 steps); keep the last wrist joint >= 0.6 rad from its limits
+                        cost += self.cfg.speed_w3_k * float(np.max(np.abs(q - q_cur) / STEP_SAFE))
+                        lo_, hi_ = getattr(self.arm, "lo", None), getattr(self.arm, "hi", None)
+                        m5 = 1.0 if lo_ is None or hi_ is None else min(float(q[5]) - float(lo_[5]), float(hi_[5]) - float(q[5]))
+                        if m5 < 0.6:
+                            cost += 2.0 * (0.6 - m5)
                     if cost >= best_cost:
                         continue
                     if not self._box_ok(q) or self.r.collisions(q, self.held):
