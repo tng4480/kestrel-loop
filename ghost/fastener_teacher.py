@@ -89,7 +89,7 @@ class TeacherConfig:
     # falls through the bore (sub13 camera: Q 0.45-0.49, 85% of reps under 0.95). Grasp it by the head like the
     # shorter bolts (no low-pad variant: tested, no better): let go ~30 mm above its rest. With the flag off
     # head_grasp_max_len stays the limit.
-    head_grasp_long: bool = False  # sub16c: off (6 rescues vs 7 new stalls); was sub16: on (#226, M30 bolt-in-bore +2.38 [+0.30,+4.43])
+    head_grasp_long: bool = True  # sub16: on (#226, M30 bolt-in-bore +2.38 [+0.30,+4.43])
     head_grasp_long_len: float = 0.105   # m: bolts up to this length (the M30x100) when the flag is on
     look_steps: int = 0
     phantom_bolt_reach: bool = True   # sub7b-build: on. camera: a released-in-bore bolt seen further than its length + 2 cm
