@@ -267,6 +267,12 @@ class TeacherPolicy(Policy):
                 self._tr = {"on": self._trace_on(obs), "ep": str(ep)[:48], "err0": self.errors}
             self.ep_compute, self.lean = 0.0, False
             self.restarts = 0
+            try:        # a new estimator: nothing of the last repetition or the warm-up calls reaches this one
+                fresh = getattr(getattr(self, "_perception", None), "new_episode", None)
+                if fresh is not None:
+                    fresh()
+            except Exception:  # noqa: BLE001  the estimator's own step-0 reset still runs
+                self.errors += 1
         else:
             self.view.update(proprio)
         dq, grip = np.zeros(6), self.view.grip_cmd if self.ctrl is not None else 1.0

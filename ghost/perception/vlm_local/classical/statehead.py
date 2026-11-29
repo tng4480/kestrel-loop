@@ -83,7 +83,9 @@ class StateHead:
         self.model = torch.jit.load(str(path), map_location=self.dev).eval()
         meta = path.with_suffix(".json")
         self.meta = json.loads(meta.read_text()) if meta.exists() else {}
-        if self.dev.type == "cuda":
+        # RC_FP32_STRICT=1 (default off): keep the head in FP32 on the GPU (judging-GPU numerics study)
+        self.half = self.dev.type == "cuda" and os.environ.get("RC_FP32_STRICT", "0") != "1"
+        if self.half:
             self.model = self.model.half()
 
     def predict(self, items: list[tuple[str, np.ndarray, Any]]) -> list[dict]:
@@ -101,7 +103,7 @@ class StateHead:
             affs.append(aff)
         x = torch.from_numpy(to_tensor_batch(crops)).to(self.dev)
         f = torch.from_numpy(np.stack(feats)).to(self.dev)
-        if self.dev.type == "cuda":
+        if getattr(self, "half", self.dev.type == "cuda"):
             x, f = x.half(), f.half()
         with torch.inference_mode():
             kit, bcls, fcls, kp, kconf = self.model(x, f)

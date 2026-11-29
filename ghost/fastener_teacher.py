@@ -29,6 +29,7 @@ Engine specifics live in `fastener_engine.py`.
 from __future__ import annotations
 
 import math
+import os
 import time
 from dataclasses import dataclass, field
 from dataclasses import replace as _dc_replace
@@ -1202,6 +1203,14 @@ class Teacher:
         p, R = self.site_cmd()
         tgt = p + np.array([0, 0, dz]) + (back if back is not None else 0.0)
         yield from self.move((tgt, R), v or self.cfg.v_near, grip=self.grip, tol_p=0.005, tol_r=0.05)
+
+    def _report_empty_washer_close(self, name: str) -> None:
+        """Give the camera source support evidence only after a failed washer close."""
+        soft = (self.platform == "sim" and self.cfg.soft_hold_check
+                and self._soft_gap is not None and self._soft_close is not None)
+        empty = self.empty_reading if self.platform == "real" else SIM_EMPTY_READING
+        if soft or self._reading() <= empty + 0.02:
+            self.src.hint("empty_washer_close", name, self.step)
 
     def grasped(self, name: str) -> bool:
         """Holding from proprio only, in gripper-reading units so it holds on the engine and on the real 2F-140: the
@@ -2961,6 +2970,8 @@ class Teacher:
                 yield from self.pick_washer(name)
             if not self.grasped(name):
                 self.trace.events.append(f"{self.step}: {name} grasp missed")
+                if g.shape == WASHER and os.environ.get("RC_WASHER_SUPPORT_PLANE", "1") == "1":
+                    self._report_empty_washer_close(name)
                 if name in self._reopened:
                     # verify_seat re-opened it on a look that put it off the seat, and nothing is there: that look
                     # was a misread (a seated M16 re-associated to a detection 13 cm away). Placed after all.

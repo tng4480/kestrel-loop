@@ -99,6 +99,30 @@ _SEATN = r"(?:hole|bore|pocket|hex pocket)"
 _BORE_W = {"20": "m16", "28": "m24", "35": "m30"}            # bore diameters (rc_engine SEATS)
 _HEX_W = {"41": "m24", "51": "m30", "60": "m36"}             # hex pocket across flats
 _WASHER_OD = {"24": "m12", "30": "m16", "37": "m20", "60": "m33"}   # washer outer diameters (no M24/M30/M37/M60 washer)
+# audit #22 (RC_BOLT_LENGTH=1; default off = the old plan): a bolt named by its length ("the 50 mm bolt", "the bolt
+# that is 70 mm long") is its kit. Without it "50 mm" became m50, matched no bolt and fell back to the most confident
+# one (the M24 decoy). With the flag on, a named size that no visible part has gives no part ("no X for" note).
+_BOLT_LEN = {"50": "m16x50", "70": "m24x70", "100": "m30x100"}      # kit lengths; never a diameter (M12-M36)
+_MM = r"\s*-?\s*(?:mm|millimet(?:re|er)s?)"
+_LEN_ADJ = r"(?:(?!(?:bolt|nut|washer|the|a|an|and|or|then|to|into|in|on|it|its|from|of|with|at|by)\b)[\w-]+\s+){0,2}?"
+
+
+def _bolt_length_on() -> bool:
+    return os.environ.get("RC_BOLT_LENGTH", "1") == "1"
+
+
+def _bolt_lengths(t: str) -> str:
+    """'the 50 mm (long) bolt', 'the fifty-millimetre bolt', 'the bolt that is 100 mm long' -> the kit size token
+    (m16x50 / m24x70 / m30x100) before the noun. Runs before the generic 'NN mm' -> 'mNN' rewrite, so diameters
+    ('the 30 mm nut', 'the 16 mm bolt') are untouched; a 3-digit size that is no kit ('120 mm') becomes m120."""
+    for w, d in (("one hundred", "100"), ("a hundred", "100"), ("hundred", "100"), ("fifty", "50"), ("seventy", "70")):
+        t = re.sub(rf"\b{w}(?=[\s-]*(?:mm|millimet))", d, t)
+    t = re.sub(rf"\b(50|70|100){_MM}(?:[\s-]+long)?(\s+{_LEN_ADJ}bolts?\b)", lambda m: _BOLT_LEN[m.group(1)] + m.group(2), t)
+    t = re.sub(rf"\b(bolts?)\s*,?\s+(?:that is |which is |that's |)(?:about |roughly |)(50|70|100){_MM}"
+               rf"(?:[\s-]+long\b|\s+in length\b)", lambda m: _BOLT_LEN[m.group(2)] + " " + m.group(1), t)
+    t = re.sub(rf"\b(bolts?)\s+(?:with a length of|of length|of)\s+(50|70|100){_MM}(?:\s+in length)?\b",
+               lambda m: _BOLT_LEN[m.group(2)] + " " + m.group(1), t)
+    return re.sub(rf"\b(\d{{3}}){_MM}\b", r"m\1", t)
 
 
 def _normalize(text: str) -> str:
@@ -121,6 +145,8 @@ def _normalize(text: str) -> str:
                r"\s+(?:pocket|recess|cavity|slot|socket)s?\b)", lambda m: _HEX_W[m.group(1)] + m.group(2), t)
     t = re.sub(r"\b(24|30|37|60)\s*-?\s*(?:mm|millimet(?:re|er)s?)((?:\s+(?:wide|diameter|round|flat|outer))*\s+washers?\b)",
                lambda m: _WASHER_OD[m.group(1)] + m.group(2), t)
+    if _bolt_length_on():
+        t = _bolt_lengths(t)
     t = re.sub(r"\b(\d{2})\s*-?\s*(?:mm|millimet(?:re|er)s?)\b", r"m\1", t)
     t = re.sub(r"\bm[\s-](\d{2})\b", r"m\1", t)
     t = re.sub(r"\b(m\d{2})\s*x\s*(\d{2,3})\b", r"\1x\2", t)
@@ -351,8 +377,37 @@ def _parse_mentions(text: str, use_avoid: bool = True) -> list[_Mention]:
     return out
 
 
+# audit #20 (RC_PLAN_LOCATIVE=1, default off = the old search): the destination was the first seat word anywhere in
+# the segment after the part, by priority tray > pocket > hole, so "the nut next to the tray into its pocket" went to
+# the tray and "the nut in its hole" to a bore (the teacher raises NotImplementedError on a nut to a bore). With the
+# flag: locative phrases ("near / next to / beside / closest to / by the X") are cut from the destination search
+# (only when a seat word is left), the seat word right after the goal preposition wins, and a nut's hole is its
+# pocket. Part selectors ("the bolt nearer the tray") are parsed in _parse_mentions and never reach this search.
+_LOCATIVE = re.compile(r"\b(?:(?:that|which)\s+(?:is|are|sits|lies)\s+)?(?:near(?:er|est)?(?:\s+to)?|next to|beside|"
+                       r"clos(?:e|er|est) to|by)\s+(?:the\s+|a\s+|an\s+)?(?:[\w'-]+\s+){0,2}?(?:tray|bin|box|"
+                       r"container|basket|dish|fixture|block|robot|arm|hex pocket|pocket|hole|bore|edge)s?\b")
+_SEAT_WORD = re.compile(r"\b(?:tray|bin|box|container|basket|dish)\b|\b(?:hex|pocket|hole|bore)")
+_GOAL_SEAT = re.compile(r"\b(?:into|in|inside|to|onto|over|within|at)\s+(?:[\w'-]+\s+){0,4}?"
+                        r"(?:(tray|bin|box|container|basket|dish)\b|(hex|pocket)|(hole|bore))")
+
+
+def _dest_window(seg: str) -> str:
+    """The segment with locative phrases cut, if a seat word is left; else the segment as it is."""
+    cut = _LOCATIVE.sub(" ", seg)
+    return cut if cut != seg and _SEAT_WORD.search(cut) else seg
+
+
+def _goal_seat_word(seg: str) -> str | None:
+    """'tray' / 'pocket' / 'hole' for the seat word right after the first goal preposition, else None."""
+    g = _GOAL_SEAT.search(seg)
+    if g is None:
+        return None
+    return "tray" if g.group(1) else "pocket" if g.group(2) else "hole"
+
+
 def _attach_destinations(text: str, mentions: list[_Mention]) -> list[_Mention]:
     t = " " + text.lower().replace(",", " , ").replace(".", " . ") + " "
+    locative = os.environ.get("RC_PLAN_LOCATIVE", "1") == "1"
     keep: list[_Mention] = []
     for i, m in enumerate(mentions):
         if m.avoid:
@@ -388,21 +443,29 @@ def _attach_destinations(text: str, mentions: list[_Mention]) -> list[_Mention]:
         nxt = mentions[i + 1].start if i + 1 < len(mentions) else len(t)
         seg = t[m.end:nxt]
         if m.dest is None:
-            ms = re.search(r"\b(m\d+)\s+" + _ADJ + r"(hole|bore|pocket|hex)", seg)
-            if re.search(r"\b(tray|bin|box|container|basket|dish)\b", seg):
+            dseg = _dest_window(seg) if locative else seg
+            ms = re.search(r"\b(m\d+)\s+" + _ADJ + r"(hole|bore|pocket|hex)", dseg)
+            word = _goal_seat_word(dseg) if locative else None
+            if word is not None:
+                m.dest = word
+                if m.dest == "hole" and m.kind == "washer" and re.search(r"\b(over|on|cover|above)\b", seg):
+                    m.dest = "over_hole"
+            elif re.search(r"\b(tray|bin|box|container|basket|dish)\b", dseg):
                 m.dest = "tray"
-            elif re.search(r"\b(hex|pocket)", seg):
+            elif re.search(r"\b(hex|pocket)", dseg):
                 m.dest = "pocket"
-            elif re.search(r"\b(hole|bore)", seg):
+            elif re.search(r"\b(hole|bore)", dseg):
                 m.dest = "over_hole" if m.kind == "washer" and re.search(r"\b(over|on|cover|above)\b", seg) else "hole"
-            elif re.search(r"\bnext to\b|\bbeside\b", seg):
+            elif re.search(r"\bnext to\b|\bbeside\b", dseg):
                 m.dest = "next_to"
+            if locative and m.kind == "nut" and m.dest == "hole":
+                m.dest = "pocket"                # a nut's "hole" is its hex pocket (a nut can't go into a bore)
             if ms:
                 m.dest_size = SIZE_OF.get(ms.group(1))
             lead = t[max(0, m.start - 30):m.start]
             if m.kind == "bolt" and m.dest == "tray" and (_GOAL_STANDING.search(seg) or re.search(r"\bstand\s+(?:\w+\s+){0,3}$", lead)):
                 m.goal_pose = "standing"
-            sup = re.search(r"\b(\w+)\s+" + _SEAT_ADJ + r"(?:hole|bore|hex pocket|pocket)", seg)
+            sup = re.search(r"\b(\w+)\s+" + _SEAT_ADJ + r"(?:hole|bore|hex pocket|pocket)", dseg)
             if sup and sup.group(1) in SMALL + LARGE + MID:
                 m.dest_rel = _rel_of(sup.group(1))
         keep.append(m)
@@ -433,6 +496,9 @@ def _candidates(parts: list[dict], m: _Mention, used: set[int]) -> list[int]:
     idx = [i for i, p in enumerate(parts) if _kind(p) == m.kind and i not in used]
     if m.size is not None:
         exact = [i for i in idx if _size(parts[i].get("kit", "")) == m.size]
+        if not exact and _bolt_length_on() and not any(_kind(p) == m.kind and _size(p.get("kit", "")) == m.size
+                                                       for p in parts):
+            return []                        # audit #22: a size no visible part of the kind has -> no part, no guess
         idx = exact or idx
     elif m.kind in ("nut", "washer") and m.rel_size is None and not (m.near or m.far):
         main = [i for i in idx if _size(parts[i].get("kit", "")) > CLUTTER_MAX]
@@ -604,6 +670,9 @@ def _plan(instruction: str, parts: list[dict], seats: dict, use_avoid: bool = Tr
         used.add(i)
         chosen.append((m, i))
         refs.append((m.start, m.kind, i))
+    washer_bore = os.environ.get("RC_PLANNER_WASHER_BORE", "1") == "1"
+    through_bore = _through_bolt_bore(text, low, raw, chosen, parts, seats) if washer_bore else None
+    default_over: set[int] = set()              # washers whose over-hole came from the unsized default (audit #9)
     for m, i in chosen:
         dest = None
         if m.dest == "through" and m.on_mention is not None and m.kind == "bolt":
@@ -636,6 +705,10 @@ def _plan(instruction: str, parts: list[dict], seats: dict, use_avoid: bool = Tr
             # "over the hole" without a size: the hole the instruction's bolt (if any) goes to, else the largest
             bores = sorted((k for k in seats if k.startswith("bore_")), key=lambda k: -int(k.split("_m")[1]))
             dest = f"over:{bores[0]}" if bores else None
+            if washer_bore:
+                # audit #9 (RC_PLANNER_WASHER_BORE=1): the bore of the bolt sent through it, else the largest as before
+                dest = f"over:{through_bore}" if through_bore else dest
+                default_over.add(i)
         else:
             dest = _seat_for(m, parts[i], seats)
         if dest is None:
@@ -655,8 +728,13 @@ def _plan(instruction: str, parts: list[dict], seats: dict, use_avoid: bool = Tr
             if "through" not in t2[m.end:nxt] and m.dest != "through":
                 continue
             # the bolt goes into the washer's hole and rests on the washer: dest "through:<seat>:<washer index>"
+            dest = f"through:{seat}:{washer}"
+            if washer_bore and washer in default_over:
+                # audit #9: the washer's hole was a guess, so a bolt of another size keeps its own hole
+                own = _bore_for(m, parts[i], seats)
+                dest = own if own and own != seat else dest
             out.goals = [g for g in out.goals if g.part != i]
-            out.goals.append(Goal(i, f"through:{seat}:{washer}", m.text))
+            out.goals.append(Goal(i, dest, m.text))
             out.notes = [n for n in out.notes if "'" + m.text + "'" not in n]
     _pair_washer_bolt(out, parts, seats)
     seen_parts: set[int] = set()
@@ -673,6 +751,25 @@ def _plan(instruction: str, parts: list[dict], seats: dict, use_avoid: bool = Tr
         elif re.search(r" after (?!that|this|which|it\b|wards)", low) and not lead.startswith("after "):
             out.goals.reverse()                  # "Seat the nut after inserting the bolt" -> bolt first
     return out
+
+
+def _through_bolt_bore(text: str, low: str, raw: list[_Mention], chosen: list, parts: list[dict],
+                       seats: dict) -> str | None:
+    """Audit #9: the hole of the bolt sent through the washer ("..., then insert the M24 bolt through it"), found
+    the way the "through it" pass finds that bolt. None when no such bolt is named or they need different holes."""
+    t2 = " " + text.lower().replace(",", " , ").replace(".", " . ") + " "
+    starts = sorted(x.start for x in raw)
+    through_ref = re.search(r"through (it|the washer)", low) is not None
+    bores = set()
+    for m, i in chosen:
+        if m.kind != "bolt":
+            continue
+        nxt = next((st for st in starts if st > m.start), len(t2))
+        if m.dest == "through" or (through_ref and "through" in t2[m.end:nxt]):
+            b = _bore_for(m, parts[i], seats)
+            if b:
+                bores.add(b)
+    return next(iter(bores)) if len(bores) == 1 else None
 
 
 def _bore_for(m: _Mention, part: dict, seats: dict) -> str | None:

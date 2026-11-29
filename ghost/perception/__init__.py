@@ -195,6 +195,56 @@ def _seatchecker():
     return _SC or None
 
 
+def _washer_table_center(cur, detection, camera, state):
+    """Return a table-plane center when the wrist box independently supports that height."""
+    table_z = state.table_z + 0.5 * cur.kit.thickness
+    old_z = float(cur.pos[2])
+    if old_z - table_z <= 0.02 or detection.class_name != cur.kit_id or detection.conf < 0.80:
+        return None
+
+    x0, y0, x1, y1 = detection.xyxy
+    observed = np.array([x1 - x0, y1 - y0])
+    if min(observed) < 12 or x0 < 2 or y0 < 2 or x1 >= camera.width - 2 or y1 >= camera.height - 2:
+        return None
+
+    origin, direction = camera.unproject_ray(*detection.kpts_xy[0])
+    if direction[2] >= -1e-5 or origin[2] <= old_z:
+        return None
+
+    old_center = origin + (old_z - origin[2]) / direction[2] * direction
+    table_center = origin + (table_z - origin[2]) / direction[2] * direction
+    radius = 0.5 * cur.kit.outer_diameter
+    fixture = state.fixture
+    fixture_xy = np.array([fixture.x, fixture.y])
+    c, s = math.cos(fixture.yaw), math.sin(fixture.yaw)
+    fixture_local = np.array([[c, s], [-s, c]])
+    footprint = np.asarray(fixture.half_footprint) + radius + 0.01
+    block_center = origin + (fixture.block_top_z - origin[2]) / direction[2] * direction
+    if any(np.all(np.abs(fixture_local @ (p[:2] - fixture_xy)) <= footprint)
+           for p in (old_center, table_center, block_center)):
+        return None
+    if any(np.linalg.norm(center[:2] - part.pos[:2]) < radius + 0.5 * part.kit.width + 0.01
+           for name, part in state.parts.items() if name != cur.name
+           for center in (old_center, table_center)):
+        return None
+
+    angles = np.arange(32) * (2 * np.pi / 32)
+    rim = radius * np.stack((np.cos(angles), np.sin(angles), np.zeros(32)), axis=1)
+    half_t = 0.5 * cur.kit.thickness
+    rim = np.vstack((rim + [0, 0, half_t], rim - [0, 0, half_t]))
+    errors = []
+    for center in (old_center, table_center):
+        u, v, depth = camera.project(center + rim)
+        if np.min(depth) <= 0.002:
+            return None
+        extent = np.array([np.ptp(u), np.ptp(v)])
+        errors.append(float(np.mean(np.abs(extent - observed))))
+    old_error, table_error = errors
+    if old_error - table_error >= 1.0 and table_error <= 0.10 * min(observed):
+        return table_center
+    return None
+
+
 class Estimator:
     def __init__(self, refresh: int = 60, match_radius: float = 0.07):
         self.FS, self.PL, self.V, self.D = _imports()
@@ -212,6 +262,7 @@ class Estimator:
         self._open_claim = None   # part -> kit the last wrist measurement favoured (resize needs two)
         self.followup: tuple[str, int] | None = None
         self.followup_steps = 8
+        self._empty_washer: tuple[str, int] | None = None
         self.stale_steps = 20
         self.log: list[dict] = []
 
@@ -236,6 +287,12 @@ class Estimator:
 
     # ----------------------------------------------------------------- public
     def hint(self, event: str, part: str, step: int) -> None:
+        if event == "empty_washer_close":
+            if os.environ.get("RC_WASHER_SUPPORT_PLANE", "1") == "1":
+                self._empty_washer = (part, step)
+            return
+        if event in ("grasped", "released"):
+            self._empty_washer = None
         if event.startswith("expect:"):
             # the teacher's predicted landing spot of a pushed nut (#121): the next wrist look at this part matches
             # near that spot, as a flat nut, instead of near its stale on-edge track
@@ -254,6 +311,7 @@ class Estimator:
     def update(self, obs: dict[str, Any], step: int):
         new_episode = self.state is None or step == 0 or step < getattr(self.state, "step", 0)
         if new_episode:
+            self._empty_washer = None
             self._size_votes = {}
             self._edge_axis = {}
             self._expect = {}
@@ -991,6 +1049,18 @@ class Estimator:
                              **({"expected": [round(float(v), 4) for v in exp]} if exp is not None else {})})
             return False
         d, pts, anchor = best
+        table_center = None
+        miss = getattr(self, "_empty_washer", None)
+        if (miss is not None and miss[0] == name and 0 < step - miss[1] <= 60
+                and self.held is None and cur.shape == "washer" and pts[0] is not None
+                and os.environ.get("RC_WASHER_SUPPORT_PLANE", "1") == "1"):
+            table_center = _washer_table_center(cur, d, cam, self.state)
+            if table_center is not None:
+                zs = [float(table_center[2])] * 3
+                pts = {k: hit(d, k) for k in (0, 1, 2)}
+                self.log.append({"step": step, "kind": "washer_support_plane", "part": name,
+                                 "miss_step": miss[1], "old_z": float(cur.pos[2]),
+                                 "table_z": float(table_center[2])})
         pos, R = cur.pos.copy(), cur.R.copy()
         fit, cls0 = None, cls
         if ONEDGE_FIX and cur.shape == "nut" and pts[0] is not None and cur.pos[2] < self.state.table_z + 0.05:
@@ -1078,6 +1148,8 @@ class Estimator:
                         yaw = math.atan2(v[1], v[0]) - (math.pi / 2 if k is pts[2] else 0.0)
                 if yaw is not None:
                     R = self._rot("nut", np.array([0.0, 0.0, 1.0]), yaw)
+        if table_center is not None:
+            pos[2] = table_center[2]
         # Measured camera-frame bias of the detector's centre keypoint for flat nuts and washers (pack engine, wrist at
         # 0.14-0.22 m, random gripper yaw, tools/test_fastener_source.py --random-yaw): the estimate sits ~3.9 mm
         # toward image-left (and ~2.4 mm image-down for nuts). Undo it in the camera frame so it follows the gripper.
@@ -1205,6 +1277,24 @@ def load(weights_dir: str | None = None) -> None:
     try:
         _EST.D.warmup_detector()
     except Exception:  # noqa: BLE001  the classical pipeline still runs without the detector
+        pass
+
+
+def new_episode() -> None:
+    """The policy calls this when a request starts a new episode (new episode_id, or step 0). The estimator is built
+    again, so nothing of the last repetition (or of the runner's warm-up calls) can reach this one, whatever fields
+    are added later (audit #15; Estimator.__init__ loads no weights: the models are module-level caches). The
+    per-episode vision caches are emptied too. RC_EPISODE_RESET=0 turns it off (A/B only)."""
+    global _EST
+    if _EST is None or not EPISODE_RESET:
+        return
+    old = _EST
+    _EST = Estimator(refresh=old.refresh, match_radius=old.match_radius)
+    try:
+        _EST.V._HINT_CACHE.clear()
+        _EST.V._TRIPOD_CACHE.clear()
+        _EST.D._PRED_MEMO = None
+    except Exception:  # noqa: BLE001
         pass
 
 
