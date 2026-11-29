@@ -694,13 +694,447 @@ def _fit_fixture_pose(
     return best_pose, conf
 
 
+def _rotvec_from_two_dirs(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Minimal rotation vector r such that Exp(r) @ src = dst (unit vectors)."""
+    c = np.cross(src, dst)
+    s = float(np.linalg.norm(c))
+    d = float(np.clip(np.dot(src, dst), -1.0, 1.0))
+    if s < 1e-10:
+        return np.zeros(3, dtype=float)
+    return (math.atan2(s, d) / s) * c
+
+
+def _rodrigues_single(r: np.ndarray) -> np.ndarray:
+    theta = float(np.linalg.norm(r))
+    if theta < 1e-10:
+        return np.eye(3, dtype=float)
+    k = r / theta
+    kx, ky, kz = float(k[0]), float(k[1]), float(k[2])
+    K = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], dtype=float)
+    return np.eye(3, dtype=float) + math.sin(theta) * K + (1.0 - math.cos(theta)) * (K @ K)
+
+
+def _mat_to_rotvec(R: np.ndarray) -> np.ndarray:
+    """Exact SO(3) log map returning a 3-element rotation vector."""
+    tr = float(R[0, 0] + R[1, 1] + R[2, 2])
+    cos_a = max(-1.0, min(1.0, 0.5 * (tr - 1.0)))
+    ang = math.acos(cos_a)
+    if ang < 1e-7:
+        return 0.5 * np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]], dtype=float)
+    s = 2.0 * math.sin(ang)
+    if abs(s) < 1e-7:
+        import cv2
+        rvec, _ = cv2.Rodrigues(np.asarray(R, dtype=np.float64))
+        return rvec.ravel().astype(float)
+    return (ang / s) * np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]], dtype=float)
+
+
+def _orbit_dr_for_dp(
+    nom_pos: np.ndarray,
+    nom_mat: np.ndarray,
+    dp_new: np.ndarray,
+    pivot_w: np.ndarray,
+    d_target_cam: np.ndarray,
+    roll_rad: float = 0.0,
+) -> np.ndarray:
+    """Rotation delta dr keeping world pivot_w projecting along camera ray d_target_cam from nom_pos + dp_new."""
+    v = nom_mat.T @ (pivot_w - (nom_pos + dp_new))
+    vn = float(np.linalg.norm(v))
+    if vn < 1e-6:
+        return np.zeros(3, dtype=float)
+    r_align = _rotvec_from_two_dirs(d_target_cam, v / vn)
+    if abs(roll_rad) < 1e-9:
+        return r_align
+    return _mat_to_rotvec(_rodrigues_single(r_align) @ _rodrigues_single(roll_rad * d_target_cam))
+
+
+def _solve_pnp_seed(
+    nom_pos: np.ndarray,
+    nom_mat: np.ndarray,
+    f: float,
+    cx: float,
+    cy: float,
+    obj_pts: np.ndarray | None,
+    img_pts: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Iterative PnP seed (dpos, drot) from 3D world points and 2D pixels, initialized at nominal pose."""
+    if obj_pts is None or img_pts is None or len(obj_pts) < 4:
+        return None
+    try:
+        import cv2
+        K = np.array([[f, 0.0, cx], [0.0, f, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+        S = np.diag([1.0, -1.0, -1.0])  # MuJoCo/OpenGL camera -> OpenCV camera axes
+        R_init = S @ nom_mat.T
+        t_init = -R_init @ nom_pos
+        rvec0, _ = cv2.Rodrigues(R_init)
+        ok, rvec, tvec = cv2.solvePnP(
+            np.asarray(obj_pts, dtype=np.float64),
+            np.asarray(img_pts, dtype=np.float64),
+            K,
+            None,
+            rvec=rvec0.copy(),
+            tvec=t_init.copy(),
+            useExtrinsicGuess=True,
+            flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+        if not ok:
+            return None
+        R_cv, _ = cv2.Rodrigues(rvec)
+        R_mj = (S @ R_cv).T
+        p_mj = -R_cv.T @ tvec.ravel()
+        dp = p_mj - nom_pos
+        dr = _mat_to_rotvec(nom_mat.T @ R_mj)
+        if not (np.all(np.isfinite(dp)) and np.all(np.isfinite(dr))):
+            return None
+        return dp, dr
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _estimate_fixture_shift_template(
+    soft_fix: np.ndarray,
+    nom_cam: Camera,
+    fx: float,
+    fy: float,
+    fyaw: float,
+) -> tuple[float, float] | None:
+    """Fast multi-scale 4x downsampled template match of nominal fixture silhouette against soft_fix."""
+    try:
+        import cv2
+    except Exception:  # noqa: BLE001
+        return None
+    H, W = soft_fix.shape[:2]
+    ds = 4
+    Hs, Ws = H // ds, W // ds
+    full_m, _, _ = _fixture_masks(nom_cam, fx, fy, fyaw)
+    ys, xs = np.where(full_m)
+    if len(xs) < 100:
+        return None
+    x0 = max(0, int(xs.min()) // ds - 2)
+    x1 = min(Ws, int(xs.max()) // ds + 3)
+    y0 = max(0, int(ys.min()) // ds - 2)
+    y1 = min(Hs, int(ys.max()) // ds + 3)
+    if (x1 - x0) < 6 or (y1 - y0) < 6:
+        return None
+    sf_ds = soft_fix[:Hs * ds, :Ws * ds].reshape(Hs, ds, Ws, ds).mean(axis=(1, 3)).astype(np.float32)
+    fm_ds = full_m[:Hs * ds, :Ws * ds].reshape(Hs, ds, Ws, ds).mean(axis=(1, 3)).astype(np.float32)
+    tmpl0 = fm_ds[y0:y1, x0:x1]
+    pad = 40
+    sx0, sy0 = max(0, x0 - pad), max(0, y0 - pad)
+    sx1, sy1 = min(Ws, x1 + pad), min(Hs, y1 + pad)
+    search = sf_ds[sy0:sy1, sx0:sx1]
+    cx_t0, cy_t0 = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+    best_val, best_du, best_dv = -1e9, 0.0, 0.0
+    for sc in (0.90, 1.00, 1.10):
+        tw = max(4, int(round(tmpl0.shape[1] * sc)))
+        th = max(4, int(round(tmpl0.shape[0] * sc)))
+        if search.shape[0] < th or search.shape[1] < tw:
+            continue
+        t_s = cv2.resize(tmpl0, (tw, th), interpolation=cv2.INTER_AREA)
+        res = cv2.matchTemplate(search, t_s, cv2.TM_CCOEFF_NORMED)
+        _, mv, _, ml = cv2.minMaxLoc(res)
+        if mv > best_val:
+            best_val = float(mv)
+            best_du = float((sx0 + ml[0] + 0.5 * tw) - cx_t0) * ds
+            best_dv = float((sy0 + ml[1] + 0.5 * th) - cy_t0) * ds
+    if best_val < 0.25:
+        return None
+    return best_du, best_dv
+
+
+def _calibrate_side_camera_hybrid(
+    img: np.ndarray,
+    cam_name: str,
+    maps: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    robot_mask: np.ndarray | None,
+    fixture_xyyaw: np.ndarray | None,
+    seat_kpts: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[Camera, dict[str, Any]]:
+    """Hybrid multi-start orbit-coupled + non-coplanar tripod self-calibration (RC_CAL_HYBRID_PNP=1).
+
+    Combines multi-start 3D translation seeds (PnP + damped-translation seeds from wrist-anchored fixture seats
+    when available, or multi-scale 2D template-match fixture lock otherwise) with an orbit-coupled refinement
+    scoring non-coplanar constraints (table border z=0.0 + 3D fixture silhouette z=0..0.115 + bounded Cauchy
+    keypoint reprojection), breaking the coplanar z=0.115 depth-vs-pitch ambiguity and recovering >=50 mm / 3.5 deg
+    eval-profile tripod shifts.
+    """
+    nom_pos, nom_mat = side_camera_pose(cam_name)
+    H, W = img.shape[:2]
+    f = 0.5 * H / math.tan(math.radians(SIDE_CAMERA_FOVY) * 0.5)
+    cx, cy = 0.5 * W, 0.5 * H
+
+    soft_fix, soft_tbl, grad_fine, grad_coarse = maps
+    tbl_pts, tbl_ins = _table_border_samples()
+
+    fix_pts_w = fix_ins_w = None
+    pivot_fix: np.ndarray | None = None
+    if fixture_xyyaw is not None:
+        fx, fy, fyaw = float(fixture_xyyaw[0]), float(fixture_xyyaw[1]), float(fixture_xyyaw[2])
+        c, s = math.cos(fyaw), math.sin(fyaw)
+        rel = nom_pos - np.array([fx, fy, 0.0])
+        cam_loc = np.array([c * rel[0] + s * rel[1], -s * rel[0] + c * rel[1], rel[2]])
+        p_loc, i_loc = _fixture_silhouette_samples(cam_loc, n_per_edge=10)
+        R_f = _rot_z(fyaw)
+        fix_pts_w = p_loc @ R_f.T + np.array([fx, fy, 0.0])
+        fix_ins_w = i_loc @ R_f.T
+        pivot_fix = fix_pts_w.mean(axis=0)
+
+    obj_pts = img_pts = None
+    if seat_kpts is not None:
+        op_raw, ip_raw = seat_kpts
+        op_a = np.asarray(op_raw, dtype=float)
+        ip_a = np.asarray(ip_raw, dtype=float)
+        if op_a.ndim == 2 and op_a.shape[1] == 3 and ip_a.ndim == 2 and ip_a.shape == (len(op_a), 2) and len(op_a) >= 3:
+            obj_pts, img_pts = op_a, ip_a
+
+    max_pos = 0.065
+    max_rot = math.radians(7.0)
+    prior_pos = 0.035
+    prior_rot = math.radians(4.0)
+    kpt_weight = 0.9
+
+    def eval_cam_batch(dpos_b: np.ndarray, drot_b: np.ndarray, gmap: np.ndarray, off_px: float) -> np.ndarray:
+        B = len(dpos_b)
+        cpos = nom_pos[None, :] + dpos_b
+        R_d = _rodrigues_batch(drot_b)
+        cmat = np.einsum("ij,bjk->bik", nom_mat, R_d)
+        total = np.zeros(B, dtype=float)
+
+        # Table border edges (z = 0.0) — anchors table-plane rays and breaks z=0.115 depth-vs-pitch ambiguity
+        u0, v0, d0 = _project_batch_cam(tbl_pts, cpos, cmat, f, cx, cy)
+        u1, v1, _ = _project_batch_cam(tbl_pts + 0.015 * tbl_ins, cpos, cmat, f, cx, cy)
+        du, dv = u1 - u0, v1 - v0
+        nrm = np.hypot(du, dv) + 1e-6
+        nu, nv = du / nrm, dv / nrm
+        s_in, ok1 = _bilinear_sample(soft_tbl, u0 + off_px * nu, v0 + off_px * nv)
+        s_out, ok2 = _bilinear_sample(soft_tbl, u0 - off_px * nu, v0 - off_px * nv)
+        ge, ok3 = _bilinear_sample(gmap, u0, v0)
+        ok = ok1 & ok2 & ok3 & (d0 > 0.1)
+        if robot_mask is not None:
+            ui = np.clip(np.round(u0).astype(np.int32), 0, W - 1)
+            vi = np.clip(np.round(v0).astype(np.int32), 0, H - 1)
+            ok &= ~robot_mask[vi, ui]
+        pt_sc = np.where(ok, np.clip(s_in - s_out, -0.4, 1.8) + 0.02 * np.clip(ge, 0.0, 60.0), 0.0)
+        total += pt_sc.sum(axis=-1) / np.maximum(ok.sum(axis=-1), 1)
+
+        # 3D fixture silhouette edges (z = 0.0 .. 0.115)
+        if fix_pts_w is not None:
+            u0, v0, d0 = _project_batch_cam(fix_pts_w, cpos, cmat, f, cx, cy)
+            u1, v1, _ = _project_batch_cam(fix_pts_w + 0.008 * fix_ins_w, cpos, cmat, f, cx, cy)
+            du, dv = u1 - u0, v1 - v0
+            nrm = np.hypot(du, dv) + 1e-6
+            nu, nv = du / nrm, dv / nrm
+            s_in, ok1 = _bilinear_sample(soft_fix, u0 + off_px * nu, v0 + off_px * nv)
+            s_out, ok2 = _bilinear_sample(soft_fix, u0 - off_px * nu, v0 - off_px * nv)
+            ge, ok3 = _bilinear_sample(gmap, u0, v0)
+            ok = ok1 & ok2 & ok3 & (d0 > 0.1)
+            if robot_mask is not None:
+                ui = np.clip(np.round(u0).astype(np.int32), 0, W - 1)
+                vi = np.clip(np.round(v0).astype(np.int32), 0, H - 1)
+                ok &= ~robot_mask[vi, ui]
+            pt_sc = np.where(ok, np.clip(s_in - s_out, -0.6, 2.0) + 0.025 * np.clip(ge, 0.0, 60.0), 0.0)
+            total += 1.7 * (pt_sc.sum(axis=-1) / np.maximum(ok.sum(axis=-1), 1))
+
+        # Bounded Cauchy keypoint reprojection score (robust to 2-4 px detector noise & outliers)
+        if obj_pts is not None and img_pts is not None:
+            uk, vk, dk = _project_batch_cam(obj_pts, cpos, cmat, f, cx, cy)
+            err = np.hypot(uk - img_pts[None, :, 0], vk - img_pts[None, :, 1])
+            k_sc = np.where(dk > 0.1, 1.0 / (1.0 + (err / 5.0) ** 2), 0.0)
+            total += kpt_weight * k_sc.mean(axis=-1)
+
+        prior = 0.5 * (np.sum((dpos_b / prior_pos) ** 2, axis=-1) + np.sum((drot_b / prior_rot) ** 2, axis=-1))
+        return total - 0.02 * prior
+
+    seed_dps: list[np.ndarray] = []
+    seed_drs: list[np.ndarray] = []
+
+    # 1. Widened rotation grid at dpos=0 (+-3.0 deg)
+    ang0 = np.radians(np.linspace(-3.0, 3.0, 5))
+    rx, ry, rz = np.meshgrid(ang0, ang0, ang0, indexing="ij")
+    dr0 = np.stack([rx.ravel(), ry.ravel(), rz.ravel()], axis=-1)
+    seed_dps.append(np.zeros_like(dr0))
+    seed_drs.append(dr0)
+
+    # 2. Fixture look-at target ray & optional PnP + damped-translation seeds
+    orbit_pivot = pivot_fix
+    d_tgt: np.ndarray | None = None
+    roll_hint = 0.0
+    used_pnp = False
+
+    if obj_pts is not None and img_pts is not None:
+        orbit_pivot = obj_pts.mean(axis=0)
+        u_obs, v_obs = float(img_pts[:, 0].mean()), float(img_pts[:, 1].mean())
+        d_kpt = np.array([(u_obs - cx) / f, -(v_obs - cy) / f, -1.0], dtype=float)
+        d_kpt /= np.linalg.norm(d_kpt)
+        d_tgt = d_kpt
+        if len(obj_pts) >= 4:
+            pnp_s = _solve_pnp_seed(nom_pos, nom_mat, f, cx, cy, obj_pts, img_pts)
+            if pnp_s is not None:
+                dp_p, dr_p = pnp_s
+                # Sanity-reject wild PnP outliers; clamp mild coplanar depth overshoots to bounds
+                if float(np.max(np.abs(dp_p))) <= 0.15 and float(np.max(np.abs(dr_p))) <= math.radians(18.0):
+                    used_pnp = True
+                    dp_p_c = np.clip(dp_p, -max_pos, max_pos)
+                    dr_p_c = np.clip(dr_p, -max_rot, max_rot)
+                    roll_hint = float(dr_p_c[2])
+                    pnp_dps = [dp_p_c]
+                    pnp_drs = [dr_p_c]
+                    for alpha in (0.0, 0.35, 0.70):
+                        dp_a = alpha * dp_p_c
+                        dr_a = _orbit_dr_for_dp(nom_pos, nom_mat, dp_a, orbit_pivot, d_tgt, roll_rad=roll_hint)
+                        if np.all(np.abs(dr_a) <= max_rot):
+                            pnp_dps.append(dp_a)
+                            pnp_drs.append(dr_a)
+                    seed_dps.append(np.array(pnp_dps))
+                    seed_drs.append(np.array(pnp_drs))
+
+    if (d_tgt is None or not used_pnp) and fixture_xyyaw is not None and pivot_fix is not None:
+        nom_cam = Camera(cam_name, nom_pos, nom_mat, SIDE_CAMERA_FOVY, W, H)
+        sh = _estimate_fixture_shift_template(
+            soft_fix, nom_cam, float(fixture_xyyaw[0]), float(fixture_xyyaw[1]), float(fixture_xyyaw[2])
+        )
+        if sh is not None:
+            du_t, dv_t = sh
+            un, vn, _ = nom_cam.project(pivot_fix)
+            d_tmpl = np.array([(float(un) + du_t - cx) / f, -(float(vn) + dv_t - cy) / f, -1.0], dtype=float)
+            d_tmpl /= np.linalg.norm(d_tmpl)
+            if d_tgt is None:
+                d_tgt = d_tmpl
+                orbit_pivot = pivot_fix
+            elif not used_pnp:
+                # Keypoints were present but PnP was rejected as outlier: add template-locked seeds too
+                tdps, tdrs = [], []
+                for dx in (-0.040, 0.0, 0.040):
+                    for dy in (-0.040, 0.0, 0.040):
+                        for dz in (-0.040, 0.0, 0.040):
+                            dp_c = np.array([dx, dy, dz], dtype=float)
+                            dr_c = _orbit_dr_for_dp(nom_pos, nom_mat, dp_c, pivot_fix, d_tmpl, roll_rad=0.0)
+                            if np.all(np.abs(dr_c) <= max_rot):
+                                tdps.append(dp_c)
+                                tdrs.append(dr_c)
+                if tdps:
+                    seed_dps.append(np.array(tdps))
+                    seed_drs.append(np.array(tdrs))
+
+    # 3. Orbit-locked 3x3x3 dpos grid (-40, 0, +40 mm) x 3 roll angles
+    if d_tgt is not None and orbit_pivot is not None:
+        pos_g = (-0.040, 0.0, 0.040)
+        rolls = (roll_hint - math.radians(2.5), roll_hint, roll_hint + math.radians(2.5))
+        odps, odrs = [], []
+        for dx in pos_g:
+            for dy in pos_g:
+                for dz in pos_g:
+                    dp_c = np.array([dx, dy, dz], dtype=float)
+                    for roll in rolls:
+                        dr_c = _orbit_dr_for_dp(nom_pos, nom_mat, dp_c, orbit_pivot, d_tgt, roll_rad=roll)
+                        if np.all(np.abs(dr_c) <= max_rot):
+                            odps.append(dp_c)
+                            odrs.append(dr_c)
+        if odps:
+            seed_dps.append(np.array(odps))
+            seed_drs.append(np.array(odrs))
+    else:
+        pos_g = np.linspace(-0.040, 0.040, 3)
+        px, py, pz = np.meshgrid(pos_g, pos_g, pos_g, indexing="ij")
+        dp2 = np.stack([px.ravel(), py.ravel(), pz.ravel()], axis=-1)
+        seed_dps.append(dp2)
+        seed_drs.append(np.zeros_like(dp2))
+
+    dpos_all = np.vstack(seed_dps)
+    drot_all = np.vstack(seed_drs)
+    scs = eval_cam_batch(dpos_all, drot_all, grad_coarse, 3.5)
+    order = np.argsort(scs)[::-1]
+    chosen: list[int] = []
+    for idx in order:
+        if len(chosen) >= 3:
+            break
+        dp_i, dr_i = dpos_all[idx], drot_all[idx]
+        if all(
+            np.linalg.norm(dp_i - dpos_all[j]) > 0.018 or np.linalg.norm(dr_i - drot_all[j]) > math.radians(1.2)
+            for j in chosen
+        ):
+            chosen.append(int(idx))
+    if not chosen:
+        chosen = [int(order[0])]
+
+    piv = orbit_pivot if orbit_pivot is not None else np.array([FIXTURE_ORIGIN[0], FIXTURE_ORIGIN[1], 0.055], dtype=float)
+
+    def refine_stages(
+        dp: np.ndarray, dr: np.ndarray, sc: float, stages: tuple[tuple[float, float, int], ...]
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        for r_step, p_step, max_it in stages:
+            for _ in range(max_it):
+                dps, drs = [], []
+                R_cur = _rodrigues_single(dr)
+                M_cur_T = (nom_mat @ R_cur).T
+                v_cur = M_cur_T @ (piv - (nom_pos + dp))
+                d_cur = v_cur / max(float(np.linalg.norm(v_cur)), 1e-6)
+                for ax in range(3):
+                    for sgn in (-1.0, 1.0):
+                        # Pure rotation step
+                        r2 = dr.copy()
+                        r2[ax] += sgn * r_step
+                        if abs(r2[ax]) <= max_rot:
+                            dps.append(dp)
+                            drs.append(r2)
+                        # Pure translation step + orbit-coupled translation step (keeps pivot locked in image)
+                        p2 = dp.copy()
+                        p2[ax] += sgn * p_step
+                        if abs(p2[ax]) <= max_pos:
+                            dps.append(p2)
+                            drs.append(dr)
+                            v_new = M_cur_T @ (piv - (nom_pos + p2))
+                            vnn = float(np.linalg.norm(v_new))
+                            if vnn > 1e-6:
+                                dr_comp = _rotvec_from_two_dirs(d_cur, v_new / vnn)
+                                r_orb = _mat_to_rotvec(R_cur @ _rodrigues_single(dr_comp))
+                                if np.all(np.abs(r_orb) <= max_rot):
+                                    dps.append(p2)
+                                    drs.append(r_orb)
+                if not dps:
+                    break
+                dps_a, drs_a = np.array(dps), np.array(drs)
+                c_scs = eval_cam_batch(dps_a, drs_a, grad_fine, 2.5)
+                k = int(np.argmax(c_scs))
+                if c_scs[k] > sc + 1e-6:
+                    sc, dp, dr = float(c_scs[k]), dps_a[k], drs_a[k]
+                else:
+                    break
+        return dp, dr, sc
+
+    # Coarse-to-fine pruning: top 3 through coarse stages -> top 2 through medium -> winner through fine
+    cands = []
+    for idx in chosen:
+        dp0 = dpos_all[idx].copy()
+        dr0 = drot_all[idx].copy()
+        sc0 = float(eval_cam_batch(dp0[None], dr0[None], grad_fine, 2.5)[0])
+        cands.append(refine_stages(dp0, dr0, sc0, ((math.radians(0.80), 0.016, 8), (math.radians(0.35), 0.008, 8))))
+    cands.sort(key=lambda x: x[2], reverse=True)
+    top2 = [refine_stages(dp, dr, sc, ((math.radians(0.15), 0.0035, 8),)) for dp, dr, sc in cands[:2]]
+    top2.sort(key=lambda x: x[2], reverse=True)
+    best_dp, best_dr, best_sc = refine_stages(*top2[0], ((math.radians(0.05), 0.0012, 8),))
+
+    cam = Camera(cam_name, nom_pos + best_dp, nom_mat @ _rodrigues_single(best_dr), SIDE_CAMERA_FOVY, W, H)
+    info = {
+        "dpos": best_dp.tolist(),
+        "drot_deg": np.degrees(best_dr).tolist(),
+        "score": float(best_sc),
+        "mode": "hybrid_pnp" if used_pnp else "hybrid_img",
+        "n_kpts": int(len(obj_pts)) if obj_pts is not None else 0,
+    }
+    return cam, info
+
+
 def _calibrate_side_camera(
     img: np.ndarray,
     cam_name: str,
     maps: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     robot_mask: np.ndarray | None,
     fixture_xyyaw: np.ndarray | None,
+    seat_kpts: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[Camera, dict[str, Any]]:
+    if _flag("RC_CAL_HYBRID_PNP", "1"):
+        return _calibrate_side_camera_hybrid(img, cam_name, maps, robot_mask, fixture_xyyaw, seat_kpts=seat_kpts)
     nom_pos, nom_mat = side_camera_pose(cam_name)
     H, W = img.shape[:2]
     f = 0.5 * H / math.tan(math.radians(SIDE_CAMERA_FOVY) * 0.5)
@@ -2259,10 +2693,13 @@ def _wrist_fixture_hint(obs: dict[str, Any]) -> dict[str, Any] | None:
         cams = _det.build_nominal_cameras(obs, {"wrist": img})
         if "wrist" not in cams:
             return None
-        if _flag("RC_STEP0_DET_REUSE", "0"):
-            # RC_STEP0_DET_REUSE=1 (default 0: the wrist detections then come from a batch of 3 instead of a batch of
-            # 1, which is not bit-identical on every CPU): one batched YOLO call on all three views; detect_scene()
-            # on this same request reuses it instead of running YOLO again
+        hybrid_pnp = _flag("RC_CAL_HYBRID_PNP", "1")
+        all_dets: dict[str, list[Any]] | None = None
+        views: dict[str, Any] = {}
+        if _flag("RC_STEP0_DET_REUSE", "0") or hybrid_pnp:
+            # RC_STEP0_DET_REUSE=1 (or RC_CAL_HYBRID_PNP=1): one batched YOLO call on all three views; detect_scene()
+            # on this same request reuses it instead of running YOLO again, and RC_CAL_HYBRID_PNP uses the side-view
+            # fixture seat keypoints to seed hybrid PnP + non-coplanar tripod calibration.
             raw = obs.get("images") or {}
             views = {"wrist": img, **{k: _decode_image(raw.get(k)) for k in ("left", "right")}}
             all_dets = det.predict_views(views)
@@ -2313,6 +2750,32 @@ def _wrist_fixture_hint(obs: dict[str, Any]) -> dict[str, Any] | None:
                     seats2, meta2 = _seats_from_fixture_pose(fx2, fy2, fyaw2)
                     r = dict(r, fixture_position=[float(fx2), float(fy2), 0.0], fixture_yaw=float(fyaw2), seats=seats2,
                              seat_meta=meta2, rim_residual_max=float(np.max(res)), fixture_confidence=0.95)
+        if hybrid_pnp and all_dets is not None:
+            r_seats = r.get("seats") or {}
+            side_kpts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            for vname in ("left", "right"):
+                vimg = views.get(vname)
+                if vimg is None:
+                    continue
+                vh, vw = vimg.shape[:2]
+                vfxs = [d for d in all_dets.get(vname, []) if d.kind == "fixture" and d.conf >= 0.25]
+                if not vfxs:
+                    continue
+                d0 = max(vfxs, key=lambda d: d.conf)
+                op, ip = [], []
+                for k, sid in det.fixture_kpt_seats.items():
+                    if sid in r_seats and d0.usable_kpt(k, vw, vh, min_conf=0.30):
+                        top_z = (
+                            float(det.fixture_seat_spec[sid][1])
+                            if sid in det.fixture_seat_spec
+                            else FIXTURE_BLOCK_TOP_Z
+                        )
+                        op.append([float(r_seats[sid][0]), float(r_seats[sid][1]), top_z])
+                        ip.append([float(d0.kpts_xy[k, 0]), float(d0.kpts_xy[k, 1])])
+                if len(op) >= 3:
+                    side_kpts[vname] = (np.asarray(op, dtype=float), np.asarray(ip, dtype=float))
+            if side_kpts:
+                r = dict(r, side_seat_kpts=side_kpts)
         _HINT_CACHE.clear()
         _HINT_CACHE[ep] = r
         return r
@@ -2392,9 +2855,12 @@ def _estimate_scene_classical(obs: dict[str, Any], fixture_hint: dict[str, Any] 
     cams: dict[str, Camera] = {}
     cam_cal_info: dict[str, Any] = {}
     rob_masks: dict[str, np.ndarray] = {}
+    side_kpts_map = ((fixture_hint or {}).get("side_seat_kpts") or {}) if _flag("RC_CAL_HYBRID_PNP", "1") else {}
     for name, img in (("left", img_left), ("right", img_right)):
         if img is not None:
-            cam_cal, info = _calibrate_side_camera(img, name, maps_by_view[name], rob_masks_nom[name], fixture_xyyaw)
+            cam_cal, info = _calibrate_side_camera(
+                img, name, maps_by_view[name], rob_masks_nom[name], fixture_xyyaw, seat_kpts=side_kpts_map.get(name)
+            )
             cams[name] = cam_cal
             cam_cal_info[name] = info
             rob_masks[name] = _project_capsules_mask(capsules, cam_cal, pad_px=4.0)
