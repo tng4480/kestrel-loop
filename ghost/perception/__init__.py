@@ -259,7 +259,6 @@ class Estimator:
         self._size_votes: dict[str, str] = {}
         self._edge_axis: dict[str, tuple[np.ndarray, np.ndarray]] = {}   # on-edge nut -> (fitted axis, xy) (#74)
         self._expect: dict[str, np.ndarray] = {}   # pushed nut -> xy (obs frame) where the teacher expects it (#121)
-        self._relook_r: dict[str, float] = {}      # grasp_memory: inflated wrist search radius for the next hover
         self._open_claim = None   # part -> kit the last wrist measurement favoured (resize needs two)
         self.followup: tuple[str, int] | None = None
         self.followup_steps = 8
@@ -285,7 +284,6 @@ class Estimator:
         self._order_cue = ""
         self._plan_missing, self._plan_missing_kinds, self._plan_instr = 0, [], ""
         self.relook_along = None
-        self._relook_r = {}
 
     # ----------------------------------------------------------------- public
     def hint(self, event: str, part: str, step: int) -> None:
@@ -304,13 +302,6 @@ class Estimator:
             except ValueError:
                 pass
             return
-        if event.startswith("radius:"):
-            # grasp_memory: inflate the next wrist re-look search radius after a missed grasp (failure-gated)
-            try:
-                self._relook_r[part] = float(event[7:])
-            except ValueError:
-                pass
-            return
         self.pending.append((event, part, step))
         if event == "grasped":
             self.held = part
@@ -324,7 +315,6 @@ class Estimator:
             self._size_votes = {}
             self._edge_axis = {}
             self._expect = {}
-            self._relook_r = {}
             self._open_claim = None
             if EPISODE_RESET:
                 self._reset_episode()
@@ -338,7 +328,6 @@ class Estimator:
                 if not self._wrist_relook(obs, step, part):
                     self._full(obs, step, first=False)          # the part moved (a missed grasp knocks it): find it
                     self._wrist_relook(obs, step, part)
-                self._relook_r.pop(part, None)
                 # second look a few steps into the descent: the arm has re-aimed on the first correction, so the
                 # part sits nearer the image centre and larger in it
                 self.followup = (part, step + self.followup_steps)
@@ -995,8 +984,7 @@ class Estimator:
             self.log.append({"step": step, "kind": "relook_error", "part": name, "error": repr(exc)})
             return False
         cur = self.state.parts[name]
-        extra_r = float(getattr(self, "_relook_r", {}).get(name, 0.0))
-        radius = max(0.08, extra_r)
+        radius = 0.08
         exp = self._expect.pop(name, None)
         if exp is not None and cur.shape == "nut":
             # #121: look for the pushed nut where the teacher predicts it landed, lying flat (the track itself still
@@ -1053,13 +1041,8 @@ class Estimator:
             if anchor is None:
                 continue
             dist = float(np.linalg.norm(anchor[:2] - cur.pos[:2]))
-            if extra_r > 0.08 and dist > 0.08 and any(
-                    o != name and op.shape == cur.shape and float(np.linalg.norm(anchor[:2] - op.pos[:2])) < 0.03
-                    for o, op in self.state.parts.items()):
-                continue
             same = d.class_name == cur.kit_id
-            bonus = 0.04 if (extra_r > 0.08 and same) else (0.01 if same else 0.0)
-            if dist - bonus < bd:
+            if dist - (0.01 if same else 0.0) < bd:
                 best, bd = (d, pts, anchor), dist
         if best is None:
             self.log.append({"step": step, "kind": "relook_nomatch", "part": name, "n_dets": len(dets),
