@@ -441,11 +441,11 @@ class TeacherConfig:
     staged_release: bool = False    # washers and nuts under 20 mm: crack the pads open, rise 1 cm, then open fully
     staged_crack: float = 0.003     # ... pad gap over the part width for the first opening (m)
     # washer forms on a camera source (issue #155; all off = the code path is unchanged)
-    wob_tip_look: bool = False  # washer onto a standing bolt, camera: an empty-hand wrist look at the standing bolt
+    wob_tip_look: bool = True  # on: the step-0 side-camera depth of a standing bolt can be ~3 cm off (cov3 s2214002 truth: 28 mm); the close look finds it within 2 mm  # washer onto a standing bolt, camera: an empty-hand wrist look at the standing bolt
                                 # before the washer pick (with the washer held it hides the tip); the placement aims at
                                 # that look's axis while later estimates stay within wob_look_keep of it, and skips the
                                 # in-hand look over the tip
-    wob_look_keep: float = 0.012
+    wob_look_keep: float = 0.10    # accept the empty-hand look's axis while later estimates stay within this (was 12 mm; truth: step-0 depth errors of 28 and 56 mm, the look within 2 mm; a base moved > 3 cm cannot score anyway)
     wob_press: bool = True  # sub13b: on (#169, gated by wob_max_bolt_len);     # washer onto a standing bolt: after the release, the pads (closed to the shank + 6 mm)
                                 # straddle the shank and press the washer down to the bearing face (PR #84 port: a washer
                                 # let go tilted binds part-way down the shank). A rep ends 6 steps after its goals are
