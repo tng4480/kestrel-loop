@@ -65,6 +65,57 @@ class Dropped(Exception):
     """The held part left the hand during a carry (the pads closed on nothing)."""
 
 
+class GraspMemory:
+    """(grasp_memory) The grasp cells that failed on ONE part: a cell is the estimate xy quantised to `cell_xy` plus
+    the grasp variant (approach yaw index, offset steps along the pads' width, hover index). A failed cell blocks the
+    same variant within `nbr` cells of it. `pick` returns the first variant of VARIANTS that is neither blocked nor
+    invalid. Pure data, no robot: the teacher records into it and asks it what to try next."""
+
+    # variants in the order they are tried: (yaw index, offset steps, hover index). Index 0 is the plain grasp. The
+    # yaw index is a turn about the approach axis (a nut: the next pair of flats, a bolt: the pads swapped, a washer:
+    # a quarter turn); offsets slide the grasp along the rotated pads' width (both axes once yaw turns).
+    VARIANTS = ((0, 0, 0), (0, 1, 0), (0, -1, 0), (1, 0, 0), (1, 1, 0), (1, -1, 0), (2, 0, 0), (2, 1, 0),
+                (2, -1, 0), (0, 2, 1), (0, -2, 1), (1, 2, 1), (1, -2, 1))
+    BASE = (0, 0, 0)
+
+    def __init__(self, cell_xy: float = 0.01, nbr: int = 0):
+        self.cell_xy, self.nbr = float(cell_xy), int(nbr)
+        self.failed: list[tuple[int, int, str, tuple]] = []
+        self.n_fail = 0
+        self.levels = 0                     # wide wrist re-looks made (picks the viewpoint of the next)
+        self.dead = 0                       # grasps refused because no variant was left at the spot
+
+    def cell(self, xy) -> tuple[int, int]:
+        return int(round(float(xy[0]) / self.cell_xy)), int(round(float(xy[1]) / self.cell_xy))
+
+    def blocked(self, xy, variant: tuple, mode: str = "") -> bool:
+        cx, cy = self.cell(xy)
+        return any(m == mode and v == tuple(variant) and abs(cx - fx) <= self.nbr and abs(cy - fy) <= self.nbr
+                   for fx, fy, m, v in self.failed)
+
+    def add(self, xy, variant: tuple, mode: str = "") -> None:
+        cx, cy = self.cell(xy)
+        self.failed.append((cx, cy, str(mode), tuple(variant)))
+        self.n_fail += 1
+
+    def variants(self, n_yaw: int = 3) -> list[tuple]:
+        return [v for v in self.VARIANTS if v[0] < n_yaw]
+
+    def pick(self, xy, n_yaw: int = 3, valid: Callable[[tuple], bool] | None = None,
+             mode: str = "") -> tuple | None:
+        """First variant, in order, that is not blocked at `xy` and that `valid` accepts; None: every one is spent."""
+        for v in self.variants(n_yaw):
+            if not self.blocked(xy, v, mode) and (valid is None or valid(v)):
+                return v
+        return None
+
+    def step_kind(self, step: int | None = None) -> str:
+        """What the next miss escalates to: a wider wrist re-look, then a different cell, then a different strategy,
+        and round again (the kind for escalation step `step`, default n_fail)."""
+        k = self.n_fail if step is None else int(step)
+        return ("relook", "cell", "strategy")[(max(k, 1) - 1) % 3]
+
+
 @dataclass
 class TeacherConfig:
     v_fast: float = 0.55        # m/s free-space site speed
@@ -462,6 +513,26 @@ class TeacherConfig:
     # constant 112.6 mm residual to the step limit).
     wd_replace_max: int = 0     # 0 = off (unbounded re-places, the previous behaviour)
     wd_replace_tol: float = 0.005   # residual change under this counts as unchanged (m; above re-look noise)
+    # non-Markov grasp memory with diversified retries (hc-grasp-memory; flag, default off, camera sources only).
+    # Deterministic loops: the grasp misses, the estimate is marked suspect at the same spot, and the same failing
+    # grasp repeats to step 1200. On: each part remembers the grasp CELLS that failed (estimate xy quantised to
+    # gm_cell_xy, the approach yaw bin and side, the grasp offset along the pads' width, the hover height; a failed
+    # cell masks gm_nbr cells around it, as in non-Markov bin picking). A miss (closed empty, dropped on the lift or
+    # in the carry) escalates in this order: (1) a wrist re-look from a viewpoint gm_relook_r away (a wider search
+    # than wd_search), (2) a DIFFERENT cell: the next unblocked variant of the grasp (offset, another yaw or side),
+    # (3) a different strategy: nudge the part and look again, or lay a standing bolt down / swap head and shank for
+    # a lying one; then (1)-(3) again. A cell that failed is never executed again (a grasp that has no unblocked
+    # variant left is not made); the memory is cleared when the goal is met. Nothing changes until the first miss.
+    grasp_memory: bool = True  # sub19: on (PR #249, +0.50 [-0.08,+1.20], 3 rescues / 0 losses, zero-miss reps bit-identical)
+    gm_shadow: bool = False         # measurement only: record the failed cells and count grasps that land in one,
+                                    # change nothing (the base arm of an A/B, to count the repeats grasp_memory removes)
+    gm_cell_xy: float = 0.01        # m, quantisation of the estimate xy
+    gm_nbr: int = 0                 # extra neighbouring cells masked around a failed cell (0 = exact 1 cm cell)
+    gm_offset: float = 0.008        # m, grasp offset along the pads' width per variant step (bolts: <= 12% of the length)
+    gm_relook_r: float = 0.05       # m, viewpoint offset on wider follow-up wrist re-looks
+    gm_relook_h: float = 0.04       # m, extra height on the first inflated wrist re-look (wider camera footprint)
+    gm_relook_radius: float = 0.18  # m, inflated wrist search radius sent to perception after a miss
+    gm_nudge: float = 0.02          # m, how far a nudge pushes the part
     # optional action noise (recording recovery data): std of joint-delta noise in rad, probability per step
     noise_std: float = 0.0
     noise_prob: float = 0.0
@@ -539,6 +610,12 @@ class Teacher:
         self._reopened: dict = {}                           # part -> placement verify_seat set aside (one grasp)
         self._misread: set[str] = set()                     # parts whose off-seat look proved a misread
         self._search_resume: dict = {}                      # seat -> pocket search index to resume at (insert_search)
+        self._gm: dict[str, GraspMemory] = {}               # grasp_memory: part -> its failed grasp cells
+        self._gm_last: tuple | None = None                  # (part, xy, variant, mode) of the grasp that last closed
+        self._gm_exhausted: str | None = None               # part whose grasp was refused: every variant had failed
+        self._gm_hover_relook: set[str] = set()             # parts whose next hover runs the lvl-0 inflated re-look
+        self.gm_stats: dict[str, int] = {"fails": 0, "grasps": 0, "repeats": 0, "variants": 0, "relooks": 0,
+                                         "strategies": 0, "exhausted": 0}
 
     # ================================================================ low level
     @property
@@ -1105,17 +1182,35 @@ class Teacher:
 
     def _grasp_at(self, name: str, ps: np.ndarray, Rs: np.ndarray, width: float, approach: np.ndarray,
                   hover: float | None = None, track: Callable[[], tuple[np.ndarray, np.ndarray]] | None = None,
-                  ) -> Iterator[Action]:
+                  gm_yaw: tuple | None = None) -> Iterator[Action]:
         """Pre-shape, go to hover (back off along -approach), descend, close, verify."""
         cfg = self.cfg
         hv = cfg.hover if hover is None else hover
         g_open = self.preshape(width)
         self._set_phase(f"approach:{name}")
         tgt = track if track is not None else (lambda: (ps, Rs))
+        gm = None
+        if self._gm_active() and name in self.s.parts:
+            # grasp_memory (or its shadow): the grasp is the plain one until a cell has failed on this part, then the
+            # first variant (offset / yaw / side / hover) that no failed cell blocks; hover_pose and tgt read it live.
+            # After a single miss (n_fail == 1), let the plain hover look run first: if it moves xy to a new cell,
+            # BASE runs with zero overhead; if xy stays in the failed cell, _gm_commit switches before descending.
+            gm = self._gm_setup(name, gm_yaw, Rs)
+            tgt0 = tgt
+            tgt = lambda: self._gm_apply(tgt0(), gm)  # noqa: E731
+            mem0 = self._gm.get(name)
+            if self._gm_on() and mem0 is not None and mem0.n_fail >= 2:
+                gm["var"] = self._gm_pick(name, tgt0, gm, approach, hv)
+                if gm["var"] is None:
+                    self._gm_exhausted = name
+                    self.gm_stats["exhausted"] += 1
+                    self.trace.events.append(f"{self.step}: gm: {name} every grasp variant at this spot has failed: "
+                                             f"no grasp")
+                    return
 
         def hover_pose():
             p, R = tgt()
-            return p - hv * approach, R
+            return p - (hv if gm is None or not gm["var"][2] else 1.6 * hv) * approach, R
 
         if not self.platform and self.cfg.grip_selftest:
             yield from self.grip_selftest(lambda: self.go_high(0.0, hover_pose()[0], hover_pose()[1]))
@@ -1135,7 +1230,18 @@ class Teacher:
             self._edge_abort[name] = self._edge_abort.get(name, 0) + 1
             self.trace.events.append(f"{self.step}: {name} hover look reads it on edge: push it over first")
             return
+        if gm is not None and self._gm_on() and name in self._gm:
+            # keep _topdown_R locked to approach's symmetry multiple so descend never flips another turn on top of ang
+            cache = getattr(self, "_td_cache", None)
+            if isinstance(cache, dict):
+                for (ph, n), ref in list(cache.items()):
+                    if ph == f"approach:{name}":
+                        cache[(f"descend:{name}", n)] = ref
         self._set_phase(f"descend:{name}")
+        if gm is not None:
+            ok = yield from self._gm_commit(name, gm, tgt0, approach, hv, hover_pose, g_open)
+            if not ok:
+                return
         if not self.inhand_reliable:     # fingers occlude the part on the way down: commit to the hover estimate
             frozen = tgt()
             tgt = lambda: frozen  # noqa: E731
@@ -1155,6 +1261,241 @@ class Teacher:
         self._centre_plan = (0, 0.0)
         if n_sq and not self.inhand_reliable and self.grasped(name):
             yield from self.centre_squeeze(name, g_open, n_sq, step_deg)
+
+    # ---------------------------------------------------------------- grasp memory (grasp_memory, gm_shadow)
+    # turns about the approach axis per yaw index (GraspMemory.VARIANTS): a nut's next pair of flats, a bolt's pads
+    # swapped (the other approach side), a washer's quarter and eighth turn
+    _GM_YAW = {"nut": (0.0, math.pi / 3, -math.pi / 3), "bolt": (0.0, math.pi),
+               "washer": (0.0, math.pi / 2, math.pi / 4)}
+
+    def _gm_on(self) -> bool:
+        """grasp_memory acts (camera sources only: a truth source has no look to be wrong)."""
+        return bool(self.cfg.grasp_memory) and not self.inhand_reliable
+
+    def _gm_active(self) -> bool:
+        """The memory records (grasp_memory, or gm_shadow: record and count only, change nothing)."""
+        return (bool(self.cfg.grasp_memory) or bool(self.cfg.gm_shadow)) and not self.inhand_reliable
+
+    def _gm_setup(self, name: str, gm_yaw: tuple | None = None, Rs0: np.ndarray | None = None) -> dict:
+        k = self.s.parts[name].kit
+        yaws = tuple(gm_yaw) if gm_yaw else self._GM_YAW.get(k.shape, self._GM_YAW["washer"])
+        if k.shape == "bolt":
+            off = min(float(self.cfg.gm_offset), 0.12 * float(k.length))
+        elif k.shape == "washer":
+            w = float(getattr(k, "outer_diameter", 0.03))
+            off = max(min(float(self.cfg.gm_offset), 0.28 * w), min(0.012, 0.2 * w))
+        else:
+            w = float(getattr(k, "across_flats", 0.03))
+            off = min(float(self.cfg.gm_offset), 0.3 * w)
+        mode = f"{getattr(self, '_picked_state', '')}:{getattr(self, 'grasp_kind', '')}"
+        free_yaw = k.shape == "washer" or getattr(self, "grasp_kind", "") == "coaxial"
+        return {"var": GraspMemory.BASE, "yaws": yaws, "off": off, "mode": mode, "free_yaw": free_yaw,
+                "R0": (np.array(Rs0, float) if Rs0 is not None else None)}
+
+    @staticmethod
+    def _gm_apply(pr: tuple, gm: dict, var: tuple | None = None) -> tuple:
+        """The grasp pose of variant `var` (default: the grasp's current one): turned about the approach axis by the
+        yaw index (relative to the fixed initial wrist yaw for free-yaw grasps so Rn is never chased), then slid along
+        the rotated pads' width by the offset steps. The plain variant returns `pr` itself."""
+        var = gm["var"] if var is None else var
+        ps, Rs = pr
+        if var == GraspMemory.BASE:
+            return ps, Rs
+        yi, oi, _hi = var
+        ang = gm["yaws"][yi]
+        R_base = (frame(z=Rs[:, 2], y=gm["R0"][:, 1])
+                  if ang and gm.get("free_yaw") and gm.get("R0") is not None else Rs)
+        R2 = R_base @ rot_z(ang) if ang else R_base
+        return (ps + (oi * gm["off"]) * R2[:, 0] if oi else ps), R2
+
+    def _gm_xy(self, name: str) -> np.ndarray:
+        return np.asarray(self.pose(name)[0][:2], float)
+
+    def _gm_valid(self, tgt0, gm: dict, var: tuple, approach: np.ndarray, hv: float) -> bool:
+        """A variant the arm can reach (the hover pose and the grasp pose) without the pads going lower than the plain
+        grasp's or twisting the last wrist joint into its limit."""
+        p0, R0 = tgt0()
+        p2, R2 = self._gm_apply((p0, R0), gm, var)
+        if float(p2[2]) < float(p0[2]) - 0.003:
+            return False
+        if var[0] != 0 and abs(float(approach[2]) + 1.0) < 0.1 and getattr(self, "arm", None) is not None:
+            if self._wrist_margin(R2, p2) < 0.25:
+                return False
+        return self._pose_reachable(p2, R2, (1.6 * hv) if var[2] else hv)
+
+    def _gm_pick(self, name: str, tgt0, gm: dict, approach: np.ndarray, hv: float) -> tuple | None:
+        """First variant of this part's grasp that no failed cell blocks at its estimate (None: every one is spent)."""
+        mem = self._gm[name]
+        return mem.pick(self._gm_xy(name), n_yaw=len(gm["yaws"]),
+                        valid=lambda v: v == GraspMemory.BASE or self._gm_valid(tgt0, gm, v, approach, hv),
+                        mode=gm.get("mode", ""))
+
+    def _gm_commit(self, name: str, gm: dict, tgt0, approach: np.ndarray, hv: float, hover_pose, g_open: float
+                   ) -> Iterator[Action]:
+        """At the end of the hover, the estimate the grasp is about to be aimed at: a cell that failed before is not
+        executed again (grasp_memory: the next variant, hovered over again; gm_shadow: counted). Returns False when
+        no variant is left, and the grasp is not made. Records the cell that closes (_gm_last) for a later failure."""
+        xy = self._gm_xy(name)
+        mode = gm.get("mode", "")
+        mem = self._gm.get(name)
+        if mem is not None and mem.blocked(xy, gm["var"], mode):
+            if not self._gm_on():
+                self.gm_stats["repeats"] += 1
+            else:
+                nv = self._gm_pick(name, tgt0, gm, approach, hv)
+                if nv is None:
+                    self._gm_exhausted = name
+                    self.gm_stats["exhausted"] += 1
+                    self.trace.events.append(f"{self.step}: gm: {name} every grasp variant at this spot has failed: "
+                                             f"no grasp")
+                    return False
+                gm["var"] = nv
+                self.gm_stats["variants"] += 1
+                self.trace.events.append(f"{self.step}: gm: {name} the look put the grasp on a failed cell: variant "
+                                         f"{nv} (yaw, offset, hover)")
+                yield from self.move(hover_pose, self.cfg.v_fast, grip=g_open, tol_p=0.004, tol_r=0.03)
+                xy = self._gm_xy(name)
+                if mem.blocked(xy, gm["var"], mode):
+                    nv = self._gm_pick(name, tgt0, gm, approach, hv)
+                    if nv is None:
+                        self._gm_exhausted = name
+                        self.gm_stats["exhausted"] += 1
+                        self.trace.events.append(f"{self.step}: gm: {name} estimate shifted onto a failed cell: "
+                                                 f"no grasp")
+                        return False
+                    gm["var"] = nv
+                    self.gm_stats["variants"] += 1
+                    yield from self.move(hover_pose, self.cfg.v_fast, grip=g_open, tol_p=0.004, tol_r=0.03)
+                    xy = self._gm_xy(name)
+                    if mem.blocked(xy, gm["var"], mode):
+                        self._gm_exhausted = name
+                        self.gm_stats["exhausted"] += 1
+                        return False
+        self._gm_last = (name, xy, gm["var"], mode)
+        self.gm_stats["grasps"] += 1
+        return True
+
+    def _gm_fail(self, name: str, why: str) -> None:
+        """The grasp that closed last on `name` failed (closed empty, dropped on the lift or in the carry): its cell
+        joins the memory. Counted once per grasp."""
+        if not self._gm_active():
+            return
+        last = self._gm_last
+        if last is None or last[0] != name:
+            return
+        self._gm_last = None
+        mem = self._gm.get(name)
+        if mem is None:
+            mem = self._gm[name] = GraspMemory(self.cfg.gm_cell_xy, self.cfg.gm_nbr)
+        mode = last[3] if len(last) > 3 else ""
+        mem.add(last[1], last[2], mode)
+        self.gm_stats["fails"] += 1
+        if self._gm_on():
+            self.trace.events.append(f"{self.step}: gm: {name} {why}: cell {mem.cell(last[1])} variant {last[2]} "
+                                     f"remembered ({mem.n_fail} failed)")
+
+    def _gm_forget(self, goal) -> None:
+        """The goal is met: its part's failed cells are cleared (grasp_memory only)."""
+        if not self._gm_on() or not getattr(self, "_gm", None):
+            return
+        name = self.alias.get(goal.part, goal.part)
+        if name in self._gm and self._goal_done(goal):
+            del self._gm[name]
+            self.trace.events.append(f"{self.step}: gm: {name} placed, grasp memory cleared")
+
+    def _gm_after_miss(self, name: str, g, goal) -> Iterator[Action]:
+        """Escalation after a miss (the failure is already in the memory): the hand is opened and lifted, then by the
+        failure count a wider wrist re-look, a plain re-look (the next grasp takes a different cell), or a different
+        strategy. Returns False when the memory has nothing left for this spot (the older rules take over)."""
+        mem = self._gm.get(name)
+        if mem is None:
+            return False
+        if getattr(self, "_gm_exhausted", None) == name:
+            self._gm_exhausted = None
+            mem.dead += 1
+            if mem.dead > 2:
+                self.trace.events.append(f"{self.step}: gm: {name} out of variants and strategies: older rules")
+                return False
+            kind = "strategy"
+        elif mem.n_fail < 2:
+            # single transient miss: cell is already recorded (so _gm_commit blocks any repeat if the hover look
+            # stays put), let the normal fast lift + attempt-2 hover look run without extra detour steps
+            return False
+        else:
+            kind = mem.step_kind(mem.n_fail - 1)
+        self.trace.events.append(f"{self.step}: gm: {name} escalation {mem.n_fail}: {kind}")
+        yield from self.gripper(self.preshape(g.width), max_steps=16)
+        yield from self.lift(0.08)
+        self.__dict__.setdefault("_look_n", {}).pop((getattr(self, "_round", 0), self.alias.get(name, name)), None)
+        if kind == "relook":
+            self.gm_stats["relooks"] += 1
+            lvl = mem.levels
+            mem.levels += 1
+            a = 0.5 * math.pi * lvl
+            r = float(self.cfg.gm_relook_r) * (1.0 if lvl == 0 else 2.0)
+            eh = float(self.cfg.gm_relook_h) + (0.0 if lvl == 0 else 0.04)
+            rad = max(float(self.cfg.gm_relook_radius), 0.25 if lvl > 0 else 0.0)
+            stamp0 = self.s.parts[name].stamp if name in self.s.parts else -1
+            if rad > 0.08:
+                self.src.hint(f"radius:{rad:.3f}", name, self.step)
+            yield from self._look_from(name, np.array([r * math.cos(a), r * math.sin(a), 0.0]), extra_h=eh)
+            if name in self.s.parts and self.s.parts[name].stamp <= stamp0:
+                self.trace.events.append(f"{self.step}: gm: {name} unseen at wide re-look: rescan")
+                yield from self.rescan(name)
+        elif kind == "cell":
+            pass                    # _look_n was cleared above: _grasp_at goes straight to the next cell and looks
+        else:
+            self.gm_stats["strategies"] += 1
+            yield from self._gm_strategy(name, goal)
+            if self.cfg.gm_relook_radius > 0.08:
+                self.src.hint(f"radius:{float(self.cfg.gm_relook_radius):.3f}", name, self.step)
+            yield from self.relook(name, force=True)
+        return True
+
+    def _gm_strategy(self, name: str, goal=None) -> Iterator[Action]:
+        """A different primitive: a standing or leaning bolt is laid down (pushed over); a lying bolt going into a
+        hole swaps head and shank once (when head_grasp applies); otherwise nudge the part to a new spot."""
+        k = self.s.parts[name].kit
+        st = self.state_of(name)
+        if k.shape == "bolt":
+            if st in ("standing", "tilted"):
+                self.trace.events.append(f"{self.step}: gm: {name} {st}: lay it down")
+                yield from self.push_over_bolt(name)
+                return
+            seat = self.s.seats[goal.seat] if (goal is not None and goal.seat and goal.seat in self.s.seats) else None
+            can_head = (self.cfg.head_grasp and self.cfg.head_miss_fallback and seat is not None and seat.kind == HOLE
+                        and k.length <= (self.cfg.head_grasp_long_len if self.cfg.head_grasp_long
+                                         else self.cfg.head_grasp_max_len) + 1e-6)
+            swapped = self.__dict__.setdefault("_gm_swapped", set())
+            if can_head and name not in swapped:
+                swapped.add(name)
+                if name in self.head_missed:
+                    self.head_missed.discard(name)
+                else:
+                    self.head_missed.add(name)
+                self.trace.events.append(f"{self.step}: gm: {name} other grasp (head or shank)")
+                return
+        yield from self._gm_nudge(name)
+
+    def _gm_nudge(self, name: str) -> Iterator[Action]:
+        """Closed pads sweep through a flat nut, washer or lying bolt's side at mid-height and move it ~gm_nudge along
+        the direction with the clearest landing (a new spot and a new pad-to-part contact for the next grasp)."""
+        g = self.s.parts[name].kit
+        p, _R = self.pose(name)
+        n = float(self.cfg.gm_nudge)
+        d = self._free_dir(name, n + 0.02)
+        if g.shape == "bolt":
+            rest = float(self.s.table_z) + max(float(self.cfg.pad_table_clear), 0.5 * float(g.diameter))
+            half = 0.5 * float(g.length)
+        else:
+            rest = float(self.s.table_z) + max(0.0008 if g.shape == "washer" else float(self.cfg.pad_table_clear),
+                                               0.5 * float(g.thickness))
+            half = 0.5 * float(getattr(g, "width", 0.03))
+        self.trace.events.append(f"{self.step}: gm: {name} nudged {1000 * n:.0f} mm toward "
+                                 f"{np.round(d[:2], 2).tolist()}")
+        yield from self._push(name, np.array(p, float), d, rest, half + 0.03, half + n)
+        land = np.array(p[:2], float) + n * d[:2]
+        self.src.hint(f"expect:{land[0]:.4f},{land[1]:.4f}", name, self.step)
 
     def _onedge_abort_now(self, name: str) -> bool:
         """(onedge_abort) A flat-nut grasp of `name` whose hover look now reads the nut on edge, within the cap."""
@@ -1444,7 +1785,8 @@ class Teacher:
             Rs = self._topdown_R(ax, sym=math.pi, p=p)
             return self._site_for_pad_tip(p, Rs, g.thickness, self.s.table_z + cfg.pad_table_clear), Rs
 
-        yield from self._grasp_at(name, *pose(), width=g.thickness, approach=DOWN, track=pose)
+        yield from self._grasp_at(name, *pose(), width=g.thickness, approach=DOWN, track=pose,
+                                  gm_yaw=(0.0, math.pi))     # pads on the end faces: only the other side is the same grasp
 
     def pick_washer(self, name: str) -> Iterator[Action]:
         g = self.s.parts[name].kit
@@ -1474,7 +1816,8 @@ class Teacher:
             ps = tip - Rs[:, 2] * (reach - grip_len)
             return ps, Rs
 
-        yield from self._grasp_at(name, *pose(), width=g.diameter, approach=pose()[1][:, 2], track=pose)
+        yield from self._grasp_at(name, *pose(), width=g.diameter, approach=pose()[1][:, 2], track=pose,
+                                  gm_yaw=(0.0, 0.5 * math.pi))    # round shank: a quarter turn of the pads
 
     def pick_side_bolt(self, name: str) -> Iterator[Action]:
         """Tilted bolt (leaning on the fixture, or standing): pads straddle the shank from the open side, site z
@@ -3007,6 +3350,11 @@ class Teacher:
                 spot = np.array(aimed[1][:2] if aimed is not None and aimed[0] == name else self.pose(name)[0][:2])
                 spots = self.miss_spots.setdefault(name, [])
                 spots.append(spot)
+                if self._gm_active():
+                    self._gm_fail(name, "grasp missed")
+                    if self._gm_on() and not (g.shape == "nut" and name not in self.pushed) and \
+                            (yield from self._gm_after_miss(name, g, goal)):
+                        continue            # a wider look, another cell or another strategy next (never the same cell)
                 if not self.inhand_reliable and len(spots) >= 2 and float(np.linalg.norm(spots[-1] - spots[-2])) < 0.01:
                     # two misses at the same estimated spot: the estimate is suspect. Look again (a stale state gets
                     # a full refresh with the wrist look); if it still says the same spot, try the other goals first
@@ -3107,6 +3455,7 @@ class Teacher:
                 retry[name] = wrong
                 self.trace.events.append(f"{self.step}: {name} touch reads {wrong} ({self.r.gap() * 1000:.1f} mm), "
                                          f"not {want}: caught off-centre? grasp again")
+                self._gm_fail(name, "caught off-centre")
                 yield from self.gripper(self.preshape(g.width), max_steps=10)
                 yield from self.lift(0.08)
                 yield from self.relook(name, force=True)
@@ -3168,6 +3517,9 @@ class Teacher:
                                          f"({1000 * gap0:.1f} -> {1000 * float(self.r.gap()):.1f} mm)")
                 if not self.grasped(name):
                     self.trace.events.append(f"{self.step}: {name} lost when the pads re-gripped: grasp again")
+                    self._gm_fail(name, "lost at the re-grip")
+                    if self._gm_on() and name in self._gm and self._gm[name].n_fail >= 2:
+                        self.__dict__.setdefault("_look_n", {}).pop((getattr(self, "_round", 0), self.alias.get(name, name)), None)
                     yield from self.gripper(self.preshape(g.width), max_steps=16)
                     yield from self.lift(0.08)
                     continue
@@ -3179,6 +3531,9 @@ class Teacher:
             if not self.grasped(name):
                 self.held, self.T_sp = None, None
                 self.trace.events.append(f"{self.step}: {name} dropped on lift")
+                self._gm_fail(name, "dropped on the lift")
+                if self._gm_on() and name in self._gm and self._gm[name].n_fail >= 2:
+                    self.__dict__.setdefault("_look_n", {}).pop((getattr(self, "_round", 0), self.alias.get(name, name)), None)
                 yield from self.hold(8)
                 continue
             self._hold_read = self._reading()          # hold_check: the reading a secure hold gives
@@ -3193,10 +3548,20 @@ class Teacher:
                 yield from self._place(goal, name, g, seat)
             except Dropped:
                 self.trace.events.append(f"{self.step}: {name} dropped during the carry")
+                self._gm_fail(name, "dropped in the carry")
                 self.held, self.T_sp = None, None
                 self.placed.pop(name, None)
                 yield from self.gripper(self.preshape(g.width), max_steps=16)
+                stamp0 = self.s.parts[name].stamp if name in self.s.parts else -1
+                multi = self._gm_on() and name in self._gm and self._gm[name].n_fail >= 2
+                if multi:
+                    self.__dict__.setdefault("_look_n", {}).pop((getattr(self, "_round", 0), self.alias.get(name, name)), None)
+                    if self.cfg.gm_relook_radius > 0.08:
+                        self.src.hint(f"radius:{float(self.cfg.gm_relook_radius):.3f}", name, self.step)
                 yield from self.relook(name, force=True)
+                if multi and name in self.s.parts and self.s.parts[name].stamp <= stamp0:
+                    self.trace.events.append(f"{self.step}: gm: {name} unseen after carry drop: rescan")
+                    yield from self.rescan(name)
                 continue
             if self.cfg.laydown_not_placed and getattr(self, "_laid_down", None) == name:
                 # laid down for a re-grasp: not placed, nothing to verify; the next attempt grasps it from a fresh look
@@ -3216,6 +3581,7 @@ class Teacher:
                     yield from self._verify_seat(goal, name, seat)
             sc = self._seatcheck(goal)
             if sc or (sc is None and self.seat_ok(goal)):
+                self._gm_forget(goal)
                 return
 
     def _place(self, goal, name: str, g, seat) -> Iterator[Action]:
@@ -3740,18 +4106,24 @@ class Teacher:
         for j in range(2):
             a = 0.5 * math.pi * (k + 2 * j)
             off = np.array([r * math.cos(a), r * math.sin(a), 0.0])
-            p, _R = self.pose(name)
-            _p, Rn = self.site_cmd()
-            Rs = self._topdown_R(Rn[:, 1])
-            above = np.array([p[0] + off[0], p[1] + off[1], max(float(p[2]) + self.cfg.relook_h, self.s.table_z + 0.16)])
-            self._set_phase(f"relook:{name}")
-            yield from self.go_high(self.grip, above, Rs)
-            yield from self.move((above, Rs), self.cfg.v_fast, tol_p=0.006, tol_r=0.05, max_steps=80)
-            self.src.hint(Hint.HOVER, name, self.step)
-            yield from self.hold(max(self.cfg.look_steps, 12))
+            yield from self._look_from(name, off)
             if float(np.linalg.norm(self.pose(name)[0][:2] - spot[:2])) > 0.01:
                 self.trace.events.append(f"{self.step}: wd {name} search look moved the estimate")
                 return
+
+    def _look_from(self, name: str, off: np.ndarray, extra_h: float = 0.0) -> Iterator[Action]:
+        """Wrist look at `name` from a viewpoint offset by `off` (xy) from its estimate: a different view of the part,
+        the arm out of the side cameras' line. No look-cap accounting (the callers decide)."""
+        p, _R = self.pose(name)
+        _p, Rn = self.site_cmd()
+        Rs = self._topdown_R(Rn[:, 1])
+        above = np.array([p[0] + off[0], p[1] + off[1],
+                          max(float(p[2]) + self.cfg.relook_h, self.s.table_z + 0.16) + float(extra_h)])
+        self._set_phase(f"relook:{name}")
+        yield from self.go_high(self.grip, above, Rs)
+        yield from self.move((above, Rs), self.cfg.v_fast, tol_p=0.006, tol_r=0.05, max_steps=80)
+        self.src.hint(Hint.HOVER, name, self.step)
+        yield from self.hold(max(self.cfg.look_steps, 12))
 
     def watchdog(self, goals) -> Iterator[Action]:
         """Parked, and still being stepped: some goal is not met (see TeacherConfig.watchdog)."""
