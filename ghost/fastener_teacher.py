@@ -136,6 +136,13 @@ class TeacherConfig:
     head_grasp_low_max_len: float = 0.055   # ... for short (light) bolts only: the M24 slips on the head strip
     head_grasp_low_gap: float = 0.001
     head_grasp_max_len: float = 0.08 # ... only for bolts up to this length (m)
+    # (flag, default off) release height of the M30x100 into its 35 mm bore: held by the shank (45 mm below the head)
+    # the pads must stay above the block, so the bolt is let go ~61 mm above its rest and moves 2-3 mm in xy while it
+    # falls through the bore (sub13 camera: Q 0.45-0.49, 85% of reps under 0.95). Grasp it by the head like the
+    # shorter bolts (no low-pad variant: tested, no better): let go ~30 mm above its rest. With the flag off
+    # head_grasp_max_len stays the limit.
+    head_grasp_long: bool = True  # sub16: on (#226, M30 bolt-in-bore +2.38 [+0.30,+4.43])
+    head_grasp_long_len: float = 0.105   # m: bolts up to this length (the M30x100) when the flag is on
     look_steps: int = 0
     phantom_bolt_reach: bool = True   # sub7b-build: on. camera: a released-in-bore bolt seen further than its length + 2 cm
                                       # from the seat is a phantom (trust the placement, no re-grasp)
@@ -302,13 +309,20 @@ class TeacherConfig:
     live_servo_steps: int = 8         # at most this many control steps
     live_servo_gain: float = 0.8
     bore_probe: bool = True     # (sub4 candidate) camera sources: centre a bolt in its bore by touch before letting go
+    # bore_probe_v2 (#150, Devin 2; default off): the bore probe above is gated on tip_z < top - 0.02, which a bolt never
+    # reaches (the bores are shallower than 20 mm), so it never runs. v2: any in-bore depth, every state source, and
+    # probe rounds repeated (max 5) until the correction is < 0.5 mm, stopping when a correction grows (oscillation).
+    bore_probe_v2: bool = True  # sub16: on, narrow (M16 through-washer only; Opus +2.74 [+1.70,+4.05])
+    bore_probe_v2_kits: str = "bolt_m16x50"  # sub16       # comma list of bolt kit ids v2 applies to ("" = every bolt); others keep v1
+    bore_probe_v2_rounds: int = 5      # probe rounds at most (each ~20-30 steps)
+    bore_probe_v2_through_only: bool = True  # sub16   # v2 only for a bolt going through a washer laid over its bore
     fixture_corr: bool = True   # ... and shift every later seat by the fixture offset that reveals
     fixture_corr_max: float = 0.012   # larger offsets are not believed (m)
     goal_step_cap: int = 450      # (flag, default off; steps, e.g. 450) a goal whose first two attempts took longer than
                                 # this returns once, so the other goals are tried before its later attempts
     lean_topdown: bool = True   # (flag, default off) a leaning bolt whose side-grasp pose the arm cannot reach is gripped
                                 # from straight above instead (then laid down / carried as any side-held bolt)
-    probe_gate: float = 0.005    # (flag, default off; m, e.g. 0.005) camera sources: a bolt whose bore probe finds no wall,
+    probe_gate: float = 0.0  # sub16: off (LOO +0.43 [+0.03,+0.82]; audit #1 stale-seat gate)    # (flag, default off; m, e.g. 0.005) camera sources: a bolt whose bore probe finds no wall,
                                 # or a bore centre further than this from the camera's, is not in its bore (64+16 b&n
                                 # reps: every seated bolt probed <= 2.8 mm; the two beside the bore: no wall, 11.2 mm):
                                 # not let go there and counted as placed, but laid down and grasped again from a fresh look
@@ -319,6 +333,10 @@ class TeacherConfig:
     # aims the next one at the probed bore centre instead of the identical aim.
     probe_gate_fresh: bool = False
     probe_gate_learned: float = 0.010   # m: the gate with probe_gate_fresh when this insertion learned the offset
+    # issue #183 (flag, default off): substitute() may only try a part labelled the measured kit or the wanted one
+    # (the label-swap cases); never the nearest same-shape size. That fallback seated the washer_m16 decoy for 'the
+    # largest washer' when the washer_m20 grasp stalled (s6_11 s9710421: decoy in the tray zeroes the rep).
+    sub_size_guard: bool = True  # sub14: on (#184, no harm, removes the nearest-size decoy fallback)
     revisit_goals: bool = True  # after the first pass, come back to unmet goals while steps remain
     # issue #80, camera sources: a plan ordered only by weak sequencing ("A, then B"; planner order_cue == "weak") is a
     # SOFT order: goals still go in the stated order, but a goal that comes back unmet (stuck: misses, lay-downs, touch
@@ -401,6 +419,25 @@ class TeacherConfig:
     search_line: bool = False   # ... bolts held from the side: first along the one line a pivot in the pads can move
                                 # the tip (the approach direction), 6 / 12 / 18 mm each way
     search_learn: bool = True   # ... that last part (off: search only; the offset can include a hand-frame error)
+    # (flag, default off) release precision, washer over a hole (the largest low-Q washer cell, M33 over the bores).
+    # Let go from the full opening (washer width + release_margin, 6 mm a side) the ring is still ~4 mm (truth) to
+    # ~10 mm (camera, stale wrist bias) above the block, lands tilted and slides, and the engine's success hold starts
+    # on the first sample inside the 2 mm height tolerance, mid-settle: sub13 camera, bias off, 33 of 48 M33 placements
+    # are height-limited. Crack the pads open to the ring's outer diameter + release_guide_gap first: it drops flat
+    # between them, centred on the hand, and they keep it there for release_guide_wait steps while it settles; then
+    # the normal full opening and back-off (so a washer that is not the last goal still gets its retreat).
+    # staged_release (crack, rise 1 cm, then open; measured -3.7) is a different thing: the pads never rise here.
+    # Camera A/B: notes in the PR. Only the hole path of _place_flat (a washer over a standing bolt is #169's).
+    release_guided: bool = True  # sub16: on (#224, washer over bore +2.26 legacy bias)
+    release_guide_gap: float = 0.0015    # m of pad gap over the ring's outer diameter in the first opening
+                                         # (truth lab: 1.25-2 mm best, 0.7 mm and less pinches it, 2.5 mm and more loses it)
+    release_guide_wait: int = 3          # steps held there before the full opening
+    # (flag, default off) M20 over the M16 bore: the pads come down on the block with the ring still ~13 mm above it
+    # and the hand stalls with its command up to 31 mm below the live wrist (sweep: 45 of 60 low-Q M20 cases, truth
+    # state too). Opening the pads releases that stored error: the hand drops onto the ring and shoves it (position
+    # 2-4 mm, tilt 3 deg). Pull the command back to the live pose (no preload), pads still closed, then open.
+    release_unload: bool = True  # sub16: on (#225, +0.64 on top of #224)
+    release_unload_min: float = 0.003    # m: only when the live wrist is this far from its command
     staged_release: bool = False    # washers and nuts under 20 mm: crack the pads open, rise 1 cm, then open fully
     staged_crack: float = 0.003     # ... pad gap over the part width for the first opening (m)
     # washer forms on a camera source (issue #155; all off = the code path is unchanged)
@@ -450,7 +487,7 @@ class TeacherConfig:
     # on the table. On: a lay-down is not recorded in `placed`, do_goal skips the hold / verify look / seat check
     # after it (and undoes a seat offset this insertion learned, as _verify_seat's re-open did), and
     # _insert_stalled is reset at the start of every placement.
-    laydown_not_placed: bool = True  # lean: on (audit #13)
+    laydown_not_placed: bool = True  # sub19: on (audit #13 A/B +0.55 [-0.17,+1.68], rescues a b&n eval stall)
     # watchdog (issue #46): the engine ends a repetition HOLD_STEPS (6) steps after every goal is met, so a teacher
     # still being stepped some steps after it parked knows that some goal is NOT met. Instead of idling to the step
     # limit: wrist re-look at every goal's seat, re-open the goals the fresh look does not confirm (own placement no
@@ -469,7 +506,7 @@ class TeacherConfig:
     # at most this many full perception looks per goal part per round (the grasp-hover tracking look, a pre-push
     # relook, a seat verify, a watchdog search look, the washer-base look); past the cap the teacher acts on the
     # estimate it already has instead of paying 6-12 held steps (plus the approach motion) for the same picture.
-    look_cap: int = 0  # lean build: off (as SUB13b); field kept for grasp-memory compatibility
+    look_cap: int = 3  # sub14: on (#181, +0.7 [0.0,+1.6]);           # 0 = off (unbounded, the previous behaviour)
     # wd_replace_max > 0: a forced near-miss re-place of a part whose residual is unchanged (< wd_replace_tol) from
     # when it was last picked counts as futile; after this many futile picks the part is left as-is, and with no
     # candidate left the watchdog parks for good (s6_11 s9710421: the same part re-placed every 16 steps at a
@@ -486,7 +523,7 @@ class TeacherConfig:
     # (3) a different strategy: nudge the part and look again, or lay a standing bolt down / swap head and shank for
     # a lying one; then (1)-(3) again. A cell that failed is never executed again (a grasp that has no unblocked
     # variant left is not made); the memory is cleared when the goal is met. Nothing changes until the first miss.
-    grasp_memory: bool = True  # lean: on (PR #249, failure-gated)
+    grasp_memory: bool = True  # sub19: on (PR #249, +0.50 [-0.08,+1.20], 3 rescues / 0 losses, zero-miss reps bit-identical)
     gm_shadow: bool = False         # measurement only: record the failed cells and count grasps that land in one,
                                     # change nothing (the base arm of an A/B, to count the repeats grasp_memory removes)
     gm_cell_xy: float = 0.01        # m, quantisation of the estimate xy
@@ -823,6 +860,8 @@ class Teacher:
             if n in self.placed:
                 continue
             rank = 0 if p.kit_id == measured else (1 if p.kit_id == want else 2)
+            if rank == 2 and self.cfg.sub_size_guard:
+                continue                # a size neither measured nor wanted: the instruction never asked for it
             size = abs(KIT[p.kit_id].width - KIT[want].width)
             cands.append((rank, size, n))
         return min(cands)[2] if cands else None
@@ -1180,10 +1219,12 @@ class Teacher:
                 self.platform = "sim"
             yield from self.go_high(g_open, hover_pose()[0], hover_pose()[1])
         yield from self.move(hover_pose, cfg.v_fast, grip=g_open, tol_p=0.004, tol_r=0.03)
-        self.src.hint(Hint.HOVER, name, self.step)
-        look = cfg.look_steps if self.inhand_reliable else max(cfg.look_steps, 12)
-        if look:            # a camera source re-looks (twice) from here: track its estimate while hovering
-            yield from self.move(hover_pose, cfg.v_near, grip=g_open, tol_p=0.0, tol_r=0.0, max_steps=look)
+        if self._look_open(name):
+            self._spend_look(name)
+            self.src.hint(Hint.HOVER, name, self.step)
+            look = cfg.look_steps if self.inhand_reliable else max(cfg.look_steps, 12)
+            if look:        # a camera source re-looks (twice) from here: track its estimate while hovering
+                yield from self.move(hover_pose, cfg.v_near, grip=g_open, tol_p=0.0, tol_r=0.0, max_steps=look)
         if self._onedge_abort_now(name):
             self._grasp_abort = name
             self._edge_abort[name] = self._edge_abort.get(name, 0) + 1
@@ -1894,11 +1935,40 @@ class Teacher:
                 best, best_cost = d, cost
         return best
 
+    def _look_open(self, name: str) -> bool:
+        """look_cap: may another full perception look be spent on this part this round? Truth sources and an off
+        cap always pass. A denied look is logged once per part per round."""
+        if self.cfg.look_cap <= 0 or self.inhand_reliable:
+            return True
+        key = (getattr(self, "_round", 0), self.alias.get(name, name))
+        if getattr(self, "_look_n", {}).get(key, 0) < self.cfg.look_cap:
+            return True
+        denied = getattr(self, "_look_denied", None)
+        if denied is None:
+            self._look_denied = denied = set()
+        if key not in denied:
+            denied.add(key)
+            self.trace.events.append(f"{self.step}: {name} look cap {self.cfg.look_cap} reached this round: "
+                                     f"acting on the existing estimate")
+        return False
+
+    def _spend_look(self, name: str) -> None:
+        if self.cfg.look_cap <= 0 or self.inhand_reliable:
+            return
+        key = (getattr(self, "_round", 0), self.alias.get(name, name))
+        d = getattr(self, "_look_n", None)
+        if d is None:
+            self._look_n = d = {}
+        d[key] = d.get(key, 0) + 1
+
     def relook(self, name: str, force: bool = False, at: np.ndarray | None = None) -> Iterator[Action]:
         """Camera sources: bring the wrist camera above the part's estimate (or above the point `at`) and hint
         HOVER, so the source re-looks at it from close before a skill that has no grasp hover of its own (a push)."""
         if self.inhand_reliable or not (self.cfg.relook_push or force) or name not in self.s.parts:
             return
+        if not self._look_open(name):
+            return
+        self._spend_look(name)
         self._set_phase(f"relook:{name}")
         p, _R = self.pose(name)
         k = self.s.parts[name].kit
@@ -2017,10 +2087,16 @@ class Teacher:
         yield from self.hold(10)
 
     # ================================================================ skills: placing
-    def release(self, width: float, back: np.ndarray, n_wait: int = 6) -> Iterator[Action]:
+    def release(self, width: float, back: np.ndarray, n_wait: int = 6, guided: bool = False) -> Iterator[Action]:
         g = self.r.grip_for_gap(width + self.cfg.release_margin)
         self._set_phase(f"release:{self.held}")
         staged = None
+        if guided and self.cfg.release_guided and self.held in self.s.parts:
+            # release_guided: let it settle between the barely open pads before they spring wide
+            staged = self.part_from_site(*self.r.site_live())
+            gg = self.r.grip_for_gap(width + self.cfg.release_guide_gap)
+            yield from self.gripper(gg, max_steps=16)
+            yield from self.hold(self.cfg.release_guide_wait, gg)
         if self.cfg.staged_release and self.held in self.s.parts and (
                 self.s.parts[self.held].shape == "washer" or self._small(self.held)):
             # a light part flicks off a pad that springs fully open: crack the pads just past it, rise 1 cm slowly
@@ -2299,13 +2375,31 @@ class Teacher:
             fc0 = np.array(self._fix_corr, float).copy()
             self._learn_seat_offset(name, seat)          # (a line offset is the hand's tilt, not the fixture)
             learned_now = not np.array_equal(fc0, self._fix_corr)
-        if self.cfg.bore_probe and not self.inhand_reliable and not on and tip_z < top - 0.02:
+        v2 = self.cfg.bore_probe_v2 and (not self.cfg.bore_probe_v2_kits
+                                         or g.kit_id in self.cfg.bore_probe_v2_kits.split(",")) \
+            and (not self.cfg.bore_probe_v2_through_only
+                 or (bool(on) and on in self.s.parts and self.s.parts[on].kit.shape == WASHER))
+        through_w = v2 and bool(on) and on in self.s.parts and self.s.parts[on].kit.shape == WASHER
+        if self.cfg.bore_probe and (not on or through_w) and ((v2 and tip_z < top - 0.002) or
+                                               (not v2 and not self.inhand_reliable and tip_z < top - 0.02)):
             # the bore's xy is the camera fixture estimate: centre the shank in the bore by touch, and learn the
-            # fixture's offset from it for the seats that come later
+            # fixture's offset from it for the seats that come later. Contact lag makes one round noisy (~1.5 mm
+            # residual), so iterate until the correction is under 0.5 mm (max 3 rounds).
             reach = max(seat.radius - 0.5 * g.diameter, 0.0) + self.cfg.probe_reach_extra
+            if through_w:
+                # don't shove the seated washer: lateral reach capped by its hole clearance (#150)
+                reach = min(reach, max(0.5 * (self.s.parts[on].kit.hole - g.diameter) - 0.0005, 0.0))
             self._probe_seat = seat.seat_id
-            yield from self.probe_centre(name, [np.array([1.0, 0.0]), np.array([0.0, 1.0])], reach,
-                                         live_servo=self.cfg.live_servo_bore)
+            last = None
+            for _round in range(max(1, self.cfg.bore_probe_v2_rounds) if v2 else 1):
+                yield from self.probe_centre(name, [np.array([1.0, 0.0]), np.array([0.0, 1.0])], reach,
+                                             live_servo=self.cfg.live_servo_bore)
+                if not v2 or self._probe_moved is None or float(np.linalg.norm(self._probe_moved)) < 0.0005:
+                    break
+                # oscillation guard: a correction larger than the previous round never converges
+                if last is not None and float(np.linalg.norm(self._probe_moved)) > last:
+                    break
+                last = float(np.linalg.norm(self._probe_moved))
             if self.cfg.probe_gate > 0 and not self.out_of_time():
                 why = "no wall" if self._probe_moved is None else ""
                 if not why:
@@ -2613,8 +2707,9 @@ class Teacher:
             pre = np.array([*xy(), pre[2]])
             yield from self.move(lambda: self.site_for_part(pre, Rp), self.cfg.v_near, grip=0.0, tol_p=0.0015,
                                  tol_r=0.01, settle=0.01, max_steps=40)
-        if base and not self.inhand_reliable and not skip_look:
+        if base and not self.inhand_reliable and not skip_look and self._look_open(base):
             # the base part has had no close look yet: look at it now
+            self._spend_look(base)
             self.src.hint(Hint.HOVER, base, self.step)
             yield from self.hold(12, 0.0)
             pre = np.array([*xy(), pre[2]])
@@ -2652,7 +2747,26 @@ class Teacher:
                 if self.out_of_time():
                     self.trace.events.append(f"{self.step}: {name} out of steps: let go on the shank")
                     break
-        yield from self.release(g.width, back=np.array([0, 0, release_up]), n_wait=self.cfg.release_wait)
+        if self.cfg.release_unload and track_xy is None and not base:
+            yield from self._unload()
+        yield from self.release(g.width, back=np.array([0, 0, release_up]), n_wait=self.cfg.release_wait,
+                                guided=track_xy is None and not base)
+
+    def _unload(self) -> Iterator[Action]:
+        """(release_unload) The commanded site pose is held far from the live wrist by a contact (the pads on the block):
+        move the command back to the live pose, pads still closed, so opening them stores no error to snap out."""
+        p_cmd, R_cmd = self.site_cmd()
+        p_live = np.asarray(self.r.site_live()[0], float)
+        gap = float(np.linalg.norm(p_live - p_cmd))
+        if gap < self.cfg.release_unload_min:
+            return
+        self.trace.events.append(f"{self.step}: {self.held} unload {1000 * gap:.1f} mm of contact error before the release")
+        for _ in range(12):
+            p_live = np.asarray(self.r.site_live()[0], float)
+            dq, ep, _er = self.arm.step_toward(self.q, p_live, R_cmd, self.cfg.v_fine, 0.5)
+            if ep < 0.0005:
+                break
+            yield from self._emit(dq, 0.0)
 
     def out_of_time(self) -> bool:
         """True when another insertion retry would not finish inside the step budget (`endgame_release`)."""
@@ -2912,6 +3026,9 @@ class Teacher:
     def verify_look(self, name: str, seat) -> Iterator[Action]:
         """Point the wrist camera down at the seat from ~22 cm above it and tell the source (Hint.VERIFY), so a
         camera source can check the part in its seat before the teacher decides to retry."""
+        if not self._look_open(name):
+            return
+        self._spend_look(name)
         self._set_phase(f"verify:{name}")
         p, R = self.site_cmd()
         Rs = self._topdown_R(R[:, 1])
@@ -3171,7 +3288,8 @@ class Teacher:
                     # by the head (let go nearer the seat) unless the bolt is long: a long bolt held at its head
                     # pivots in the pads when it is turned upright
                     on_head = (self.cfg.head_grasp and seat is not None and seat.kind == HOLE
-                               and g.length <= self.cfg.head_grasp_max_len + 1e-6
+                               and g.length <= (self.cfg.head_grasp_long_len if self.cfg.head_grasp_long
+                                                else self.cfg.head_grasp_max_len) + 1e-6
                                and not (self.cfg.head_miss_fallback and name in self.head_missed))
                     if on_head:
                         self.grasp_kind = "head"
@@ -3980,6 +4098,9 @@ class Teacher:
         spots = self.miss_spots.get(name) or ([self.suspect[name]] if name in self.suspect else [])
         if not spots or self.cfg.wd_search <= 0 or name not in self.s.parts or self.inhand_reliable:
             return
+        if not self._look_open(name):
+            return
+        self._spend_look(name)
         spot = np.asarray(spots[-1], float)
         r = self.cfg.wd_search
         for j in range(2):
@@ -4036,7 +4157,33 @@ class Teacher:
                                key=lambda g: (self._wd_tightness(g), -self._wd_residual(g)))
                 if not cands:
                     return
+                if cfg.wd_replace_max > 0:
+                    # a re-place that left the residual where the last pick of the same part left it is futile
+                    # (the unchanged-residual loop: the same part re-placed every pass to the step limit). After
+                    # wd_replace_max futile picks a part is left as-is; with nobody left to try, park for good.
+                    fut = getattr(self, "_wd_replace_fut", None)
+                    if fut is None:
+                        self._wd_replace_fut = fut = {}
+                    lastr = getattr(self, "_wd_replace_res", None)
+                    if lastr is None:
+                        self._wd_replace_res = lastr = {}
+                    live = []
+                    for g in cands:
+                        r = self._wd_residual(g)
+                        if g.part in lastr and abs(r - lastr[g.part]) < cfg.wd_replace_tol:
+                            fut[g.part] = fut.get(g.part, 0) + 1
+                        elif g.part in lastr:
+                            fut[g.part] = 0
+                        if fut.get(g.part, 0) < cfg.wd_replace_max:
+                            live.append(g)
+                    if not live:
+                        self.trace.events.append(f"{self.step}: wd re-places futile (residual unchanged "
+                                                 f"{cfg.wd_replace_max}x per goal): parking")
+                        return
+                    cands = live
                 force = cands[k % len(cands)]
+                if cfg.wd_replace_max > 0:
+                    self._wd_replace_res[force.part] = self._wd_residual(force)
                 self._wd_force = force.part
                 reopen = [force]
                 self.trace.events.append(f"{self.step}: wd all goals look seated: re-place {force.part} "

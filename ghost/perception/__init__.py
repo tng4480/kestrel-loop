@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import math
 import os
 import re
@@ -71,6 +72,28 @@ BLOCK_TOP_Z, BLOCK_X, HALF_FOOTPRINT = 0.115, (-0.026, 0.125), (0.125, 0.115)
 # Recalibrated 28 Nov 15:50 for the 157.5 deg tool mount (current engine, det_real_v3, 26 stand-ins x seeds 0-3):
 # the old values (nut 3.9/2.4, washer 3.8/0 mm) were fitted to the unrotated wrist view and added 5-6 mm.
 WRIST_BIAS_M = {"nut": (-0.0018, -0.0003), "washer": (-0.0009, -0.0042)}
+# RC_WRIST_BIAS selects the table applied in _wrist_relook (read per call): "legacy" (default, the 15:50 det_real_v3
+# fit above), "off" (no correction: the raw detector estimate), "refit" (WRIST_BIAS_REFIT_M, measured for the shipped
+# det_alex_v1 by tools/wrist_bias_measure.py). RC_WRIST_BIAS_JSON='{"nut": [dx, dy], "washer": [dx, dy]}' (metres)
+# overrides the refit table.
+# Refit 29 Nov 01:00 (det_alex_v1, 2,707 looks, residual means washer +0.11/+0.22 mm, nut +0.04/-0.13 mm): ~0, so
+# "refit" is practically "off".
+WRIST_BIAS_REFIT_M = {"nut": (-0.00004, 0.00013), "washer": (-0.00011, -0.00022)}
+
+
+def wrist_bias_table() -> dict:
+    mode = os.environ.get("RC_WRIST_BIAS", "legacy").strip().lower()  # sub14L: legacy (bias off regressed the camera A/B: -1.81 pooled)
+    if mode in ("off", "0", "none"):
+        return {}
+    if mode == "refit":
+        raw = os.environ.get("RC_WRIST_BIAS_JSON", "").strip()
+        if raw:
+            try:
+                return {k: (float(v[0]), float(v[1])) for k, v in json.loads(raw).items()}
+            except (ValueError, TypeError, IndexError, AttributeError):
+                pass
+        return WRIST_BIAS_REFIT_M
+    return WRIST_BIAS_M
 # A wrist re-look moves a part only when it disagrees with the current estimate by more than this: since the step-0
 # estimate (both tripods + the home wrist view, det_real_v3) is 1.4-6 mm and a single re-look is noisier (sd 3-8 mm),
 # the re-look is a change detector (pushed parts, missed grasps), not a refinement. Orientation updates still apply.
@@ -1147,7 +1170,8 @@ class Estimator:
         # Measured camera-frame bias of the detector's centre keypoint for flat nuts and washers (pack engine, wrist at
         # 0.14-0.22 m, random gripper yaw, tools/test_fastener_source.py --random-yaw): the estimate sits ~3.9 mm
         # toward image-left (and ~2.4 mm image-down for nuts). Undo it in the camera frame so it follows the gripper.
-        bias = WRIST_BIAS_M.get(cur.shape) if cls in (FS.FLAT, "") else None
+        bias = wrist_bias_table().get(cur.shape) if cls in (FS.FLAT, "") else None
+        raw_xy = [round(float(pos[0]), 5), round(float(pos[1]), 5)]
         if bias is not None:
             right, up = np.asarray(cam.mat, float)[:, 0].copy(), np.asarray(cam.mat, float)[:, 1].copy()
             right[2] = up[2] = 0.0
@@ -1177,6 +1201,7 @@ class Estimator:
                              "goals": [(g.part, g.seat) for g in goals]})
         self.state = replace(self.state, parts=parts, goals=goals)
         self.log.append({"step": step, "kind": "relook", "part": name, "moved_m": round(float(np.linalg.norm(pos[:2] - cur.pos[:2])), 4),
+                         "raw_xy": raw_xy, "kp0": pts[0] is not None, "cls": str(cls),
                          "wrist_cls": d.class_name, "wrist_conf": round(float(d.conf), 3), "kit": cur.kit_id,
                          **({"fit": {"edge_iou": round(fit["edge_iou"], 3), "flat_iou": round(fit["flat_iou"], 3),
                                      "axis": [round(float(v), 3) for v in fit["axis"]]}} if fit is not None else {})})
