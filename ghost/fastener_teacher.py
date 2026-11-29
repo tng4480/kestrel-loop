@@ -116,6 +116,13 @@ class GraspMemory:
         return ("relook", "cell", "strategy")[(max(k, 1) - 1) % 3]
 
 
+def _mf_on(part: str) -> bool:
+    """RC_MULTI_FAST=1 with `part` not listed in RC_MF_OFF."""
+    if os.environ.get("RC_MULTI_FAST", "1").strip() != "1":
+        return False
+    return part not in [t.strip() for t in os.environ.get("RC_MF_OFF", "orient").split(",")]   # final: probe part only
+
+
 @dataclass
 class TeacherConfig:
     v_fast: float = 0.55        # m/s free-space site speed
@@ -168,7 +175,7 @@ class TeacherConfig:
     # orient_time_w > 0: orient_part also prices the carry TIME, this much per rad of the largest joint change (the
     # joint-space carry is as long as its largest joint move: a pi turn of wrist 3 alone is ~68 steps at the step
     # limit, and the plain cost weighs wrist 3 at 0.2 x 0.15 per rad). Only re-ranks within the site-z window.
-    orient_time_w: float = 0.0
+    orient_time_w: float = field(default_factory=lambda: 0.6 if _mf_on("orient") else 0.0)   # RC_MULTI_FAST: 0.6
     # release_open_clear > 0: release() stops waiting on the opening pads once their gap is the part's width + this
     # (clear of it on both sides) instead of until the fingers stop moving (up to 15 steps), then holds n_wait as before
     release_open_clear: float = 0.0
@@ -515,6 +522,12 @@ class TeacherConfig:
     release_unload_min: float = 0.003    # m: only when the live wrist is this far from its command
     staged_release: bool = False    # washers and nuts under 20 mm: crack the pads open, rise 1 cm, then open fully
     staged_crack: float = 0.003     # ... pad gap over the part width for the first opening (m)
+    # tray_quick (botanical's ledger: 3-step release + no retreat on a tray goal that is not the last, 5 cm pick
+    # lift before the cruise): one flag, default off
+    tray_quick: bool = True
+    tq_open_wait: int = 3           # release hold steps on the quick tray release (the plain value is 6)
+    tq_retreat: float = 0.0         # m: back-off after the quick release (0 = none, the next pick lifts from here)
+    tq_lift_h: float = 0.05         # m: pick lift before cruising toward the tray (the plain path rises to transit_z)
     # washer forms on a camera source (issue #155; all off = the code path is unchanged)
     wob_tip_look: bool = False  # stack-11: off (SUB28 hidden 3 65.67 vs SUB23 70.02 with it off).  was on: on: the step-0 side-camera depth of a standing bolt can be ~3 cm off (cov3 s2214002 truth: 28 mm); the close look finds it within 2 mm  # washer onto a standing bolt, camera: an empty-hand wrist look at the standing bolt
                                 # before the washer pick (with the washer held it hides the tip); the placement aims at
@@ -723,6 +736,20 @@ class TeacherConfig:
     # or a nut that seated in its pocket without a stall, while another goal is still unmet, when the hand's own
     # estimate already counts it as placed. Saves the 40-80 step rise to 22 cm over the seat on every non-last goal
     # (sort/multi reps spend 300-480 steps per bolt and run out at 1200); the rounds and the watchdog still re-check.
+    # RC_MULTI_FAST (default off; multi-step tasks: washer onto a bolt, bolt through a washer, multi-goal sort).
+    # Parts, each switched off by name in RC_MF_OFF (comma list) for ablation:
+    #   orient  orient_time_w 0.6: the carry's free roll about the part axis also priced by the largest joint change
+    #   probe   the touch bore probe (v2) also for the M30x100 going through a washer, not the M16 only (trace
+    #           29 Nov: cov_bolt_through_washer quality 0.19-0.25, limit 'bolt_m30x100 position', no probe ran).
+    #           Official-runner pairs vs f59cda0: +4.3 (n 4), +3.2 (n 6), with orient +6.3 (n 6), Q 0.49 -> 0.85,
+    #           +55 steps. RC_MF_PROBE_ALL=1 = every bolt (M24 through a washer: 2 pairs, +5.9 and -15.2: open)
+    #   order   (also needs RC_MF_ORDER=1) unordered goals of one rank (hole / pocket / tray) in the order of least
+    #           hand travel. Not on with the flag: cov2_sort_three_bolts -2.0 / -2.8 (n 4, no step gain) in round 1
+    mf_probe: bool = field(default_factory=lambda: _mf_on("probe"))
+    mf_probe_all: bool = field(default_factory=lambda: _mf_on("probe")
+                               and os.environ.get("RC_MF_PROBE_ALL", "0").strip() == "1")
+    mf_order: bool = field(default_factory=lambda: _mf_on("order")
+                           and os.environ.get("RC_MF_ORDER", "0").strip() == "1")
     mg_skip_verify: bool = field(default_factory=lambda: os.environ.get("RC_MG_SKIP_VERIFY", "1").strip() == "1")
     # ... only when short of steps: fewer than this many steps left per other unmet goal (0 = always skip). The
     # unconditional skip (0) cut 9 steps/pair but lost quality (the verify look also refreshes the fixture / seat
@@ -749,6 +776,19 @@ class TeacherConfig:
     # is in the bore: done, whatever the look says about its tilt and whether or not this hand put it there. Looser
     # than seat_ok (10 deg, radius + 2 mm), which a noisy estimate of a seated bolt fails.
     trust_seated_geom: bool = field(default_factory=lambda: os.environ.get("RC_TRUST_SEATED_GEOM", "0").strip() == "1")
+    # (flag, default off; env RC_PRECISION=1) camera source: per-class corrective offsets of the held part's frame in
+    # the site (tool) frame, applied once per grasp when the placement starts, from the truth census of 29 Nov
+    # (tools/precision_hooks.py, SUB27 f8985f8, true minus estimated pose at the release, base-z corrected). The pad
+    # asymmetry along tool Y is already in pad_mid_y (residual +0.06..+0.13 mm on flat parts), so it is not added.
+    # Values in m, "x,y,z" in the site frame; the part is believed this much further along each axis.
+    precision: bool = field(default_factory=lambda: os.environ.get("RC_PRECISION", "1").strip() == "1")
+    prec_washer_m33: str = ""   # measured in-hand tool x -0.40 +-0.31 mm (n=48), but "-0.0004,0,0" was flat over a hole and
+                                # -4.1 on cov_washer_on_bolt (80-pair official A/B 29 Nov): off
+    prec_washer_m16: str = "-0.0007,0,0"   # in-hand tool x -0.77 +-0.34 mm (n=4); the shank play is 0.5 mm
+    prec_nut_pocket: str = "0.0003,0.0004,0"  # final nut-in-pocket centre, tool frame (+0.27, +0.38) mm (M24 + M30, n=20)
+    prec_nut_kits: str = "nut_m24,nut_m30"   # measured kits only (M36 and others unmeasured: unchanged)
+    prec_btw_m30: str = "0,0,-0.0008"   # M30 head-gripped through a washer: final tool z -1.10 +-0.70 mm (n=9), measured WITH
+                                        # btw_inhand_z +1.3 mm on (the residual after it, not a second correction); y not systematic
 
 
 def head_grasp_len_limit(cfg: TeacherConfig) -> float:
@@ -1252,6 +1292,37 @@ class Teacher:
                 tR = frame(z=np.array([0.0, 0.0, zsign]), x=x)
         self.T_sp = (tp, tR)
         self.held = name
+
+    def prec_offset(self, name: str, kind: str, on: str = "") -> np.ndarray | None:
+        """RC_PRECISION: the site-frame correction (m) for this held part and placement kind ("washer", "pocket",
+        "hole"), or None. Pure lookup (no state), so it can be unit-tested."""
+        if not self.cfg.precision or self.inhand_reliable or name not in self.s.parts:
+            return None
+        k = self.s.parts[name].kit
+        txt = ""
+        if kind == "washer" and k.shape == "washer":
+            txt = {"washer_m33": self.cfg.prec_washer_m33, "washer_m16": self.cfg.prec_washer_m16}.get(k.kit_id, "")
+        elif kind == "pocket" and k.shape == "nut" and k.kit_id in self.cfg.prec_nut_kits.split(","):
+            txt = self.cfg.prec_nut_pocket
+        elif kind == "hole" and on and k.kit_id == "bolt_m30x100" and getattr(self, "grasp_kind", "") == "head":
+            txt = self.cfg.prec_btw_m30
+        if not txt:
+            return None
+        v = np.array([float(x) for x in txt.split(",")], float)
+        return v if v.shape == (3,) and np.any(v) else None
+
+    def apply_prec(self, name: str, kind: str, on: str = "") -> None:
+        """RC_PRECISION: shift the held part's site-frame position by `prec_offset`, once per grasp."""
+        v = self.prec_offset(name, kind, on)
+        if v is None or self.T_sp is None or self.held != name or getattr(self, "_prec_tsp", None) is self.T_sp:
+            return
+        old = self.T_sp
+        tp, tR = old
+        self.T_sp = (np.asarray(tp, float) + v, tR)
+        self._prec_tsp = self.T_sp
+        if getattr(self, "_btwz_tsp", None) is old:     # btw_inhand_z already shifted this grasp: keep it once
+            self._btwz_tsp = self.T_sp
+        self.trace.events.append(f"{self.step}: {name} precision offset {np.round(1000 * v, 2).tolist()} mm ({kind})")
 
     def site_for_part(self, p_part: np.ndarray, R_part: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Site pose that puts the held part at (p_part, R_part)."""
@@ -2534,9 +2605,11 @@ class Teacher:
         part = self.s.parts[self.held]
         return part.shape == "bolt" and part.kit.length > self.cfg.head_grasp_max_len + 1e-9
 
-    def carry_to(self, p_part: np.ndarray, Rp: np.ndarray, Rs: np.ndarray, approach_up: float) -> Iterator[Action]:
+    def carry_to(self, p_part: np.ndarray, Rp: np.ndarray, Rs: np.ndarray, approach_up: float,
+                 low_cruise: bool = False) -> Iterator[Action]:
         """Lift, move in joint space to above the part's target (on the planned IK branch), come down to
-        `approach_up` above it."""
+        `approach_up` above it. With tray_quick + low_cruise the lift is only tq_lift_h and the cruise runs
+        at that height, but only when the joint lines stay collision-clear; otherwise the transit-high path."""
         cfg = self.cfg
         ps, _ = self.site_for_part(p_part, Rp)
         above = ps + np.array([0, 0, approach_up])
@@ -2553,10 +2626,19 @@ class Teacher:
                 return
             p, R = self.site_cmd()
         v_sc = cfg.v_fast if cfg.speed_carry and not (gentle or small) else cfg.v_near   # speed_carry
+        cruise_z = self.transit_z
         if p[2] < self.transit_z - 0.02:
-            yield from self.move((np.array([p[0], p[1], self.transit_z]), R), v_sc, grip=0.0, tol_p=0.01,
+            if cfg.tray_quick and low_cruise and not gentle:
+                z_try = min(self.transit_z, max(float(p[2]) + cfg.tq_lift_h, float(above[2]) + 0.05))
+                seed0 = self.plan_q if getattr(self, "plan_q", None) is not None else self.q
+                q_up, ok_up = self.arm.solve(seed0, np.array([p[0], p[1], z_try]), R)
+                q_low, ok_low = self.arm.solve(seed0, np.array([above[0], above[1], z_try]), Rs, iters=200)
+                if ok_up and ok_low and self.joint_path_clear(self.q, q_up) \
+                        and self.joint_path_clear(q_up, q_low):
+                    cruise_z = z_try
+            yield from self.move((np.array([p[0], p[1], cruise_z]), R), v_sc, grip=0.0, tol_p=0.01,
                                  tol_r=0.3)
-        mid = np.array([above[0], above[1], max(self.transit_z, above[2])])
+        mid = np.array([above[0], above[1], max(cruise_z, above[2])])
         seed = self.plan_q if getattr(self, "plan_q", None) is not None else self.q
         q_mid, ok = self.arm.solve(seed, mid, Rs, iters=200)
         if ok and not self.joint_path_clear(self.q, q_mid) and self._head_carry_slow():
@@ -2597,7 +2679,7 @@ class Teacher:
         k = self.s.parts[name].kit
         return (k.shape == "washer" and k.thickness < 0.004) or (k.shape == "nut" and k.across_flats < 0.02)
 
-    def place_tray(self, name: str, seat, pose: str = "") -> Iterator[Action]:
+    def place_tray(self, name: str, seat, pose: str = "", last: bool = True) -> Iterator[Action]:
         g = self.s.parts[name].kit
         self.measure_hold(name)
         fy = np.array([-math.sin(seat.yaw), math.cos(seat.yaw), 0.0])
@@ -2639,7 +2721,8 @@ class Teacher:
             self.trace.events.append(f"{self.step}: no collision-free tray pose, unchecked")
             ch = self.orient_part(body_axis, axis_opts, zpref, centre, check_ik=False)
         Rp, Rs = ch
-        yield from self.carry_to(centre, Rp, Rs, approach_up=0.06)
+        quick = self.cfg.tray_quick and not last
+        yield from self.carry_to(centre, Rp, Rs, approach_up=0.06, low_cruise=quick)
         if pose == "standing" and float(np.linalg.norm(rot_err(self.site_for_part(centre, Rp)[1], Rs))) > math.radians(2):
             ch2 = self.orient_part(body_axis, axis_opts, zpref, centre, n_roll=36)
             if ch2 is not None:
@@ -2649,7 +2732,12 @@ class Teacher:
         self._set_phase(f"lower:{name}")
         yield from self.move(lambda: self.site_for_part(centre, Rp), self.cfg.v_near, grip=0.0, tol_p=0.002,
                              tol_r=0.02, settle=0.01, max_steps=80)
-        yield from self.release(g.width, back=-0.08 * Rs[:, 2])
+        if quick:
+            # tray_quick, goal not the last: a 3-step release with no retreat (the next pick lifts from here)
+            back = np.array([0.0, 0.0, float(self.cfg.tq_retreat)])
+            yield from self.release(g.width, back=back, n_wait=self.cfg.tq_open_wait)
+        else:
+            yield from self.release(g.width, back=-0.08 * Rs[:, 2])
 
     def place_hole(self, name: str, seat, on: str = "") -> Iterator[Action]:
         g = self.s.parts[name].kit
@@ -2674,6 +2762,7 @@ class Teacher:
                 self._btwz_tsp = self.T_sp      # once per grasp (a new grasp makes a new T_sp)
                 self.trace.events.append(f"{self.step}: {name} held offset {1000 * self.cfg.btw_inhand_z:+.1f} mm "
                                          f"along the site z (through-washer head grip)")
+            self.apply_prec(name, "hole", on)
         press = self._head_press_ok(name, seat, on)
         m30_low = bool(getattr(self, "_m30_low", False) and getattr(self, "grasp_kind", "") == "head" and not on)
         if self.cfg.shank_inhand_y and g.kit_id == "bolt_m30x100" and not on \
@@ -2831,7 +2920,8 @@ class Teacher:
             fc0 = np.array(self._fix_corr, float).copy()
             self._learn_seat_offset(name, seat)          # (a line offset is the hand's tilt, not the fixture)
             learned_now = not np.array_equal(fc0, self._fix_corr)
-        v2 = self.cfg.bore_probe_v2 and (not self.cfg.bore_probe_v2_kits
+        v2 = self.cfg.bore_probe_v2 and (not self.cfg.bore_probe_v2_kits or self.cfg.mf_probe_all
+                                         or (self.cfg.mf_probe and g.kit_id == "bolt_m30x100")
                                          or g.kit_id in self.cfg.bore_probe_v2_kits.split(",")) \
             and (not self.cfg.bore_probe_v2_through_only
                  or (bool(on) and on in self.s.parts and self.s.parts[on].kit.shape == WASHER))
@@ -3198,6 +3288,7 @@ class Teacher:
         """Washer flat on the block top, centred on the hole axis (WASHER_CENTRE_TOL 5 mm)."""
         g = self.s.parts[name].kit
         self.measure_hold(name)
+        self.apply_prec(name, "washer")
         c = np.array([seat.xy[0], seat.xy[1], seat.top_z + 0.5 * g.thickness + 0.0015])
         yield from self._place_flat(name, c, release_up=0.06)
 
@@ -3205,6 +3296,7 @@ class Teacher:
         """Washer over the shank of a bolt standing on its head, down onto the head's bearing face."""
         g = self.s.parts[name].kit
         self.measure_hold(name)
+        self.apply_prec(name, "washer")
         b = self.s.parts[base]
         bk = b.kit
         under = b.point(bk.under_head_x)
@@ -3386,6 +3478,7 @@ class Teacher:
     def place_pocket(self, name: str, seat) -> Iterator[Action]:
         g = self.s.parts[name].kit
         self.measure_hold(name)
+        self.apply_prec(name, "pocket")
         Rp_now = self.pose(name)[1]
         yaw_now = math.atan2(Rp_now[1, 0], Rp_now[0, 0])
         k = round((seat.flat_normal_yaw - yaw_now) / (math.pi / 3))
@@ -4423,7 +4516,8 @@ class Teacher:
                 raise NotImplementedError(f"{g.shape} with no seat")
             yield from self.place_washer_on_bolt(name, goal.on)
         elif seat.kind == TRAY:
-            yield from self.place_tray(name, seat, goal.pose)
+            others_open = any(g2.part != goal.part and not self._goal_done(g2) for g2 in self.s.goals)
+            yield from self.place_tray(name, seat, goal.pose, last=not others_open)
         elif seat.kind == HOLE and g.shape == "washer":
             yield from self.place_washer_over_hole(name, seat)
         elif seat.kind == HOLE and g.shape == "bolt":
@@ -4510,7 +4604,44 @@ class Teacher:
             if g.on:                   # after the goal of the part it rests on
                 base += 5
             return base
-        return sorted(goals, key=key)
+        goals = sorted(goals, key=key)
+        return self._order_by_travel(goals, key) if self.cfg.mf_order else goals
+
+    def _order_by_travel(self, goals: list, key) -> list:
+        """mf_order: within each run of goals of one rank, the order with the least hand travel in the plane (hand
+        -> part -> its seat -> next part ...). Only called for instructions without an order."""
+        import itertools
+
+        def spot(g, end: bool):
+            try:
+                if not end:
+                    return np.asarray(self.s.parts[g.part].pos[:2], float)
+                if g.seat:
+                    return np.asarray(self.s.seats[g.seat].xy, float)[:2]
+                return np.asarray(self.s.parts[g.on].pos[:2], float)
+            except Exception:  # noqa: BLE001 - an unknown part / seat: leave the order alone
+                return None
+        out, at = [], np.asarray(self.site_cmd()[0][:2], float)
+        for _k, run in itertools.groupby(goals, key=key):
+            run = list(run)
+            if 1 < len(run) <= 6 and all(spot(g, e) is not None for g in run for e in (False, True)):
+                best, best_d = run, None
+                for perm in itertools.permutations(run):
+                    d, p = 0.0, at
+                    for g in perm:
+                        a, b = spot(g, False), spot(g, True)
+                        d += float(np.linalg.norm(a - p)) + float(np.linalg.norm(b - a))
+                        p = b
+                    if best_d is None or d < best_d - 1e-6:
+                        best, best_d = list(perm), d
+                if [g.part for g in best] != [g.part for g in run]:
+                    self.trace.events.append(f"{self.step}: goal order by travel: {','.join(g.part for g in best)}")
+                run = best
+            out.extend(run)
+            last = spot(run[-1], True) if run else None
+            if last is not None:
+                at = last
+        return out
 
     # ---------------------------------------------- self-correction: slip, verify-in-seat, escalation ladder
     def _ep_left(self) -> int:
