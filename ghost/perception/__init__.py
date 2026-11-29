@@ -84,7 +84,7 @@ WRIST_BIAS_REFIT_M = {"washer_m33": (-0.0019, -0.0017), "nut_m36": (-0.0023, -0.
 
 
 def wrist_bias_table() -> dict:
-    mode = os.environ.get("RC_WRIST_BIAS", "refit").strip().lower()  # sub14r: default refit (per-kit: washer_m33, nut_m36; 0 for the rest)
+    mode = os.environ.get("RC_WRIST_BIAS", "refit").strip().lower()  # sub15r: default refit (per-kit: washer_m33, nut_m36; 0 for the rest)
     if mode in ("off", "0", "none"):
         return {}
     if mode == "refit":
@@ -138,6 +138,25 @@ RELEASE_CLAIM = os.environ.get("RC_RELEASE_CLAIM", "1") != "0"
 RELEASE_CLAIM_M = 0.03
 RAISED_PLANES = os.environ.get("RC_RAISED_PLANES", "1") != "0"
 LYING_ALONG_MOVE_M = 0.025
+# Lying bolts rest on the table (issue #187; flag RC_LYING_REST, default off). On the eval profile the jittered tripods
+# triangulate a lying bolt 35-50 mm too HIGH (and 10-25 mm off in xy along the camera rays): the grasp then closes on
+# air above it, and the wrist re-look casts its keypoints onto that raised plane (RAISED_PLANES), so it never corrects
+# itself: the same miss repeats until the episode ends (census, sweep stand-ins: lying-bolt grasps aimed > 8 mm high
+# missed 79/83 on eval, 20/20 public; 9 eval episodes vs 1 public looped on it). With the flag, a bolt read as LYING
+# away from the fixture footprint is put at its table rest height (axis at the head's half across-flats), and a part
+# lowered by more than LYING_REST_FREE_M takes the wrist re-look's along-axis position too (its tripod xy is off along
+# the ray), not only the across-axis one.
+def _match_near_first() -> bool:   # RC_MATCH_GUARD (issue #187, default off): see Estimator._match
+    return os.environ.get("RC_MATCH_GUARD", "1") == "1"  # sub15: default on (#187)
+
+
+def _lying_rest_on() -> bool:      # read per call (eval harnesses flip it between arms in one process)
+    return os.environ.get("RC_LYING_REST", "1") == "1"  # sub15: default on (#187)
+
+
+LYING_REST_MIN_M = 0.008       # only a bolt this much above its rest is lowered
+LYING_REST_FREE_M = 0.015      # lowered this much: the next wrist re-look also sets its along-axis position
+LYING_REST_FOOT_M = 0.02       # margin around the fixture footprint (a bolt on the block or in the tray is left alone)
 # Size re-measurement in the wrist look. Lying-bolt length (M30 measured 118.0 vs 118.7 mm) and, since 28 Nov
 # afternoon, flat-nut across-flats from the outline with the calibration below. Uncalibrated (reading compared with
 # the raw AF) it moved correctly-sized M30 nuts to hex_m24. Keypoint spacing echoes the detector's belief: unused.
@@ -219,6 +238,8 @@ class Estimator:
         self.followup_steps = 8
         self.stale_steps = 20
         self.log: list[dict] = []
+        self._rest_free: set = set()     # id(pos) of lying bolts lowered by RC_LYING_REST (tripod xy off along the ray)
+        self._approached: dict[str, int] = {}   # part -> HOVER hints this episode (RC_MATCH_GUARD)
 
     # ----------------------------------------------------------------- public
     def hint(self, event: str, part: str, step: int) -> None:
@@ -232,6 +253,8 @@ class Estimator:
                 pass
             return
         self.pending.append((event, part, step))
+        if event == "hover":
+            self._approached[part] = self._approached.get(part, 0) + 1
         if event == "grasped":
             self.held = part
         elif event == "released" or (event == "hover" and part == self.held):
@@ -240,6 +263,8 @@ class Estimator:
     def update(self, obs: dict[str, Any], step: int):
         new_episode = self.state is None or step == 0 or step < getattr(self.state, "step", 0)
         if new_episode:
+            self._rest_free = set()
+            self._approached = {}
             self._size_votes = {}
             self._edge_axis = {}
             self._expect = {}
@@ -763,31 +788,74 @@ class Estimator:
                 out[name] = replace(parts[i], name=name)
                 claimed.add(i)
                 used.add(name)
-        for d, i, name in pairs:                                   # pass 2: moved parts, any distance
-            if i not in claimed and name not in used:
-                out[name] = replace(parts[i], name=name)
-                claimed.add(i)
-                used.add(name)
-                self.log.append({"kind": "rematched_moved", "part": name, "moved_m": round(d, 3)})
-        # pass 3: a part that flipped (on-edge nut pushed flat) can come back with another size label; same shape,
-        # within 10 cm of its old spot, keeps its name and its original (multi-view) size
-        for name, q in old.items():
-            if name in used or name == self.held:
-                continue
-            cands = [(float(np.linalg.norm(q.pos[:2] - p.pos[:2])), i) for i, p in enumerate(parts)
-                     if i not in claimed and p.shape == q.shape]
-            if cands:
-                d, i = min(cands)
-                if d < 0.10:
-                    out[name] = replace(parts[i], name=name, kit_id=q.kit_id)
+        guard = _match_near_first()
+
+        def pass2():                                               # pass 2: moved parts, any distance
+            for d, i, name in pairs:
+                if guard and d >= self.match_radius and self._approached.get(name, 0) < 2:
+                    continue          # RC_MATCH_GUARD: the arm never came back to it after a first approach: not moved
+                if i not in claimed and name not in used:
+                    out[name] = replace(parts[i], name=name)
                     claimed.add(i)
                     used.add(name)
-                    self.log.append({"kind": "rematched_shape", "part": name, "moved_m": round(d, 3)})
+                    self.log.append({"kind": "rematched_moved", "part": name, "moved_m": round(d, 3)})
+
+        def pass3():
+            # pass 3: a part that flipped (on-edge nut pushed flat) can come back with another size label; same shape,
+            # within 10 cm of its old spot, keeps its name and its original (multi-view) size
+            for name, q in old.items():
+                if name in used or name == self.held:
+                    continue
+                cands = [(float(np.linalg.norm(q.pos[:2] - p.pos[:2])), i) for i, p in enumerate(parts)
+                         if i not in claimed and p.shape == q.shape]
+                if cands:
+                    d, i = min(cands)
+                    if d < 0.10:
+                        out[name] = replace(parts[i], name=name, kit_id=q.kit_id)
+                        claimed.add(i)
+                        used.add(name)
+                        self.log.append({"kind": "rematched_shape", "part": name, "moved_m": round(d, 3)})
+        if guard:
+            # RC_MATCH_GUARD: (1) a detection next to a known part of the same shape is that part, even under another
+            # size label, before a far part of that label may claim it as 'moved'; (2) a far 'moved' match only for a
+            # part the arm has approached at least twice (a missed grasp or a push can knock it 10+ cm; nothing else
+            # moves it). b&n s7007 eval on an A10 render: on the first hover refresh the leaning M16's track was
+            # handed a spurious M16 detection 175 mm away; the hand came down there with an M16 pre-shape, blocked
+            # for the 120-step descend cap (814 N), twice, and the bolt goal was lost.
+            pass3()
+            pass2()
+        else:
+            pass2()
+            pass3()
         n_new = max([int(k[1:]) for k in old if k[1:].isdigit()] + [-1]) + 1
         for i, p in enumerate(parts):
             if i not in claimed:
                 out[f"p{n_new}"] = replace(p, name=f"p{n_new}")
                 n_new += 1
+        return out
+
+    def _rest_lying(self, parts: list, fix) -> list:
+        """RC_LYING_REST: a bolt read as lying, outside the fixture footprint, rests on the table."""
+        if not _lying_rest_on() or fix is None:
+            return parts
+        FS = self.FS
+        z0 = self.state.table_z if self.state is not None else 0.0
+        c, s_ = math.cos(fix.yaw), math.sin(fix.yaw)
+        out = []
+        for p in parts:
+            if p.shape == "bolt" and p.cls() == FS.LYING:
+                dx, dy = float(p.pos[0]) - fix.x, float(p.pos[1]) - fix.y
+                lx, ly = c * dx + s_ * dy, -s_ * dx + c * dy
+                inside = abs(lx) < fix.half_footprint[0] + LYING_REST_FOOT_M and \
+                    abs(ly) < fix.half_footprint[1] + LYING_REST_FOOT_M
+                rest = z0 + p.kit.lying_radius
+                lift = float(p.pos[2]) - rest
+                if not inside and lift > LYING_REST_MIN_M:
+                    p = replace(p, pos=np.array([p.pos[0], p.pos[1], rest]))
+                    if lift > LYING_REST_FREE_M:
+                        self._rest_free.add(id(p.pos))
+                    self.log.append({"kind": "lying_rest", "lift_mm": round(1000 * lift, 1)})
+            out.append(p)
         return out
 
     def _full(self, obs: dict, step: int, first: bool) -> None:
@@ -810,6 +878,7 @@ class Estimator:
         parts = [p for p in (self._part(r, f"n{i}", step) for i, r in enumerate(raws)) if p is not None]
         parts = self._clean(parts)
         parts = [self._snap_lean(p, fix) for p in parts]
+        parts = self._rest_lying(parts, fix)
         if not first:
             parts = [p for p in parts if p.pos[2] < 0.25 + self.state.table_z]          # nothing floats
             if self.held is not None:
@@ -957,7 +1026,7 @@ class Estimator:
             s = (zs[k] - o[2]) / v[2]
             return o + s * v if s > 0 else None
 
-        best, bd = None, radius
+        best, best_rank = None, None
         for d in dets:
             if d.kind != cur.shape:
                 continue
@@ -968,9 +1037,12 @@ class Estimator:
             if anchor is None:
                 continue
             dist = float(np.linalg.norm(anchor[:2] - cur.pos[:2]))
-            same = d.class_name == cur.kit_id
-            if dist - (0.01 if same else 0.0) < bd:
-                best, bd = (d, pts, anchor), dist
+            cost = dist - (0.01 if d.class_name == cur.kit_id else 0.0)
+            if not cost < radius:  # also rejects non-finite distances
+                continue
+            rank = (cost, -float(d.conf), float(anchor[0]), float(anchor[1]), d.class_name, tuple(d.xyxy))
+            if best_rank is None or rank < best_rank:
+                best, best_rank = (d, pts, anchor), rank
         if best is None:
             self.log.append({"step": step, "kind": "relook_nomatch", "part": name, "n_dets": len(dets),
                              **({"expected": [round(float(v), 4) for v in exp]} if exp is not None else {})})
@@ -992,7 +1064,9 @@ class Estimator:
         bolt_dbg = {}
         if cur.shape == "bolt" and cls == FS.LYING:
             H, T = pts[1], pts[2]
+            ends = False
             if H is not None and T is not None and np.linalg.norm(H[:2] - T[:2]) > 0.3 * (kit.length + kit.head_height):
+                ends = True
                 a = np.array([H[0] - T[0], H[1] - T[1], 0.0])
                 a /= np.linalg.norm(a)
                 R = self._rot("bolt", a)
@@ -1025,7 +1099,9 @@ class Estimator:
                 if np.linalg.norm(ax) > 0.5:
                     ax = ax / np.linalg.norm(ax)
                     along = float((pos[:2] - cur.pos[:2]) @ ax)
-                    if abs(along) < LYING_ALONG_MOVE_M:
+                    wide = ends and _lying_rest_on() and id(cur.pos) in self._rest_free
+                    self.relook_along = (step, name, round(along, 4), ends, wide, pos.copy())   # eval harness only
+                    if abs(along) < LYING_ALONG_MOVE_M and not wide:
                         pos = np.array([pos[0] - along * ax[0], pos[1] - along * ax[1], pos[2]])
         elif cur.shape == "bolt" and cls == FS.TILTED and self._snap_lean(cur, self.state.fixture) is not cur:
             # leaning on the block: the wrist only has to say where along the face; tilt and height are the model's
