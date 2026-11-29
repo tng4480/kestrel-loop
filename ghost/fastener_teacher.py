@@ -511,6 +511,7 @@ class TeacherConfig:
     staged_crack: float = 0.003     # ... pad gap over the part width for the first opening (m)
     # washer forms on a camera source (issue #155; all off = the code path is unchanged)
     wob_tip_look: bool = True  # on: the step-0 side-camera depth of a standing bolt can be ~3 cm off (cov3 s2214002 truth: 28 mm); the close look finds it within 2 mm  # washer onto a standing bolt, camera: an empty-hand wrist look at the standing bolt
+    wob_tip_look_max_d: float = 0.027   # m: the tip look only for standing bolts this thin or thinner (M16/M24; not M30); 0 = all
                                 # before the washer pick (with the washer held it hides the tip); the placement aims at
                                 # that look's axis while later estimates stay within wob_look_keep of it, and skips the
                                 # in-hand look over the tip
@@ -3216,6 +3217,8 @@ class Teacher:
         b = self.s.parts[base]
         if b.shape != "bolt" or b.cls() != "standing":
             return
+        if self.cfg.wob_tip_look_max_d > 0 and float(b.kit.diameter) > self.cfg.wob_tip_look_max_d + 1e-6:
+            return      # size gate: no tip look on an M30 (v4_28 M33-on-M30 eval -35 with it, M16 families +30)
         yield from self.relook(base, force=True)
         b = self.s.parts.get(base)
         if b is not None and b.cls() == "standing":
