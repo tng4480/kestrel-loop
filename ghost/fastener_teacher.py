@@ -816,7 +816,7 @@ class TeacherConfig:
     # (tools/precision_hooks.py, SUB27 f8985f8, true minus estimated pose at the release, base-z corrected). The pad
     # asymmetry along tool Y is already in pad_mid_y (residual +0.06..+0.13 mm on flat parts), so it is not added.
     # Values in m, "x,y,z" in the site frame; the part is believed this much further along each axis.
-    precision: bool = field(default_factory=lambda: os.environ.get("RC_PRECISION", "1").strip() == "1")
+    precision: bool = field(default_factory=lambda: os.environ.get("RC_PRECISION", "0").strip() == "1")
     prec_washer_m33: str = "-0.0004,0,0"   # in-hand tool x -0.40 +-0.34 mm (n=29): the centring drag overshoots
     prec_washer_m16: str = "-0.0007,0,0"   # in-hand tool x -0.77 +-0.34 mm (n=4); the shank play is 0.5 mm
     prec_nut_pocket: str = "0.0004,0.0003,0"  # final nut-in-pocket centre, tool frame (+0.41, +0.35) mm (M24 + M30)
