@@ -450,6 +450,26 @@ class TeacherConfig:
                                 # straddle the shank and press the washer down to the bearing face (PR #84 port: a washer
                                 # let go tilted binds part-way down the shank). A rep ends 6 steps after its goals are
                                 # met, so this only acts when the washer did NOT reach the face
+    # (flag) washer onto a standing bolt: the descent and release per shank length (truth replay, cov3 s2214001 with
+    # wob_tip_look: aligned 0.6 mm over the tip, the descent's sideways admittance (comply_gain, up to 6 mm) walked the
+    # washer 5 mm off the axis before the tip, it landed on the tip, knocked the bolt 17 deg and jammed 20 mm up the
+    # shank at 28 deg). On: no admittance over a shank (a standing bolt deflects instead of guiding), and let go
+    # wob_rel_short above the bearing face on a short shank (sliding the whole shank held lands it against one side)
+    # or with the washer wob_rel_thread onto a long one (carried further it rubs and drags the bolt). False = unchanged.
+    wob_rel_port: bool = True
+    wob_rel_comply: float = 0.0      # admittance gain over the shank with wob_rel_port (comply_gain is the off value)
+    wob_rel_short: float = 0.015     # m: washer centre this far above (bearing face + half thickness); < 0 = as before
+                                     # (+2 mm). Camera A/B (M16, 96 paired reps): 0.008 +7.8, 0.015 +10.5, 0.022 +9.5,
+                                     # 0.030 +7.8 over the 045688c base; admittance kept on (0.5) erases it (-1.2)
+    wob_rel_thread: float = -1.0     # m: long shank, washer centre this far below the tip; < 0 = as before (carried
+                                     # down the shank). Camera A/B 29 Nov (det_op_v1, 3300000-19): 0.004 lost 22-30
+                                     # points on M33-over-M30 (the camera tip height is not good to 4 mm); 0.015 -5.6,
+                                     # 0.030 / 0.060 null
+    wob_rel_long: float = 0.075      # m: shanks longer than this are "long"
+    wob_rel_guided: bool = False     # ... and let go through the guided crack (release_guided) over the shank too
+    wob_rel_unload: bool = False     # ... and pull the command back to the live wrist first (release_unload)
+    wob_rel_pady: float = 0.0        # m: the descent over the shank shifts the site this far along -tool Y (sim pads
+                                     # are asymmetric: a gripped part sits ~0.68 mm along tool +Y of the grasp pose)
     wob_low_release: bool = False   # washer onto a standing bolt, camera: aim the descent lower by the washer's in-hand
                                     # height bias (census 28 Nov: the held washer sits 7-10 mm above the in-hand model, so
                                     # it was let go 10-15 mm above the bearing face and landed cocked on the head); a
@@ -479,6 +499,33 @@ class TeacherConfig:
     press_chamfer_depth: float = 0.0015     # past the expected head top (m)
     press_chamfer_min_sink: float = 0.0005  # the head sinks at least this far into the chamfer (m)
     press_chamfer_max_step: int = 850       # no press later in the episode than this step
+    # head_press (seat-port a, default off): a head-gripped bolt going straight into its bore (no washer) is let go
+    # with the pads' lowest corner head_press_clear above where the seated head's top will be (it drops about a
+    # head height), then, with no back-off and no sideways move, the pads close to head_press_close and press the
+    # head head_press_depth past its seated top within the engine's 6-step success hold (a part touching the robot
+    # is not 'released', so the hold restarts after the press): the head's corners settle on the chamfer and the
+    # bolt stands plumb and centred. Kits in head_press_kits only; a multi-goal task only when this bolt is the
+    # last goal in execution order and every goal is a bolt into a hole; never with a bigger bolt within
+    # head_press_bigger_r of the seat.
+    # Camera A/B (seat-port, s3500000-15 x public + eval profile, 12 bore families): M24 -0.01 [-0.26, +0.24]
+    # (n 384), M24 + M16 -0.03 [-0.27, +0.21] (n 432): null, kept off. Truth traces: the closing pads catch the
+    # falling head or drag it off-axis; a later press lands after the 6-step hold has latched.
+    head_press: bool = False
+    head_press_kits: str = "bolt_m24x70"   # comma or '+' separated kit ids
+    head_press_clear: float = 0.004     # m: pads' lowest corner over the seated head top at release (2 mm: the closing pads drag the head)
+    head_press_open: float = 0.008      # m: release gap over the head's across-flats
+    head_press_rel_steps: int = 2       # steps of pad opening (the head drops clear) before the pads close
+    head_press_close: float = 0.010     # m: pad gap for the press
+    head_press_over: float = 0.0        # m: optional first stage, pads this far over the seated head top (0 = none)
+    head_press_v: float = 0.10          # m/s press stroke: the touch must come before the 6th settled step
+    head_press_depth: float = 0.003     # m: press stroke past the seated head top
+    head_press_hold: int = 4
+    head_press_bigger_r: float = 0.06   # m: no press with a bigger bolt this close to the seat
+    # btw_inhand_z (seat-port b): M30x100 gripped by its head going through a washer: shift the camera-frozen
+    # held-part offset this far along the site z (approach) axis once per grasp (0 = off). Camera, paired,
+    # deterministic, cov_bolt_through_washer s3500000-63 public + eval profile: +1.3 mm +0.83 [-0.03, +1.67] (n 128,
+    # public +1.43 [+0.22, +2.61]), 0 new failures, 0 stops; -1.3 mm -1.86, +2.0 mm -1.34, +2.6 mm -4.14 (n 64 each).
+    btw_inhand_z: float = 0.0013
     verify_seat: bool = True    # sub7-build: on. an insertion that never dropped in is not 'placed' on the hand's estimate alone: the
                                 # cameras must see it in the seat, else the goal is re-opened
     # audit #13 (flag, default off): a lay-down for a re-grasp let go through release(), which recorded it in `placed`;
@@ -2241,6 +2288,17 @@ class Teacher:
             if self.cfg.through_top_from_seat and not self.inhand_reliable:
                 top = max(top, seat.top_z + w.kit.thickness)
             rest_uh = top
+            if self.cfg.btw_inhand_z and g.kit_id == "bolt_m30x100" and w.kit.shape == WASHER \
+                    and getattr(self, "grasp_kind", "") == "head" and self.T_sp is not None \
+                    and getattr(self, "_btwz_tsp", None) is not self.T_sp:
+                tp_, tR_ = self.T_sp
+                tp_ = np.asarray(tp_, float).copy()
+                tp_[2] += float(self.cfg.btw_inhand_z)
+                self.T_sp = (tp_, tR_)
+                self._btwz_tsp = self.T_sp      # once per grasp (a new grasp makes a new T_sp)
+                self.trace.events.append(f"{self.step}: {name} held offset {1000 * self.cfg.btw_inhand_z:+.1f} mm "
+                                         f"along the site z (through-washer head grip)")
+        press = self._head_press_ok(name, seat, on)
         # headings for the (horizontal) site z: away from the robot along the fixture x first
         hx = np.array([math.cos(fx.yaw), math.sin(fx.yaw), 0.0])
         hy = np.array([-math.sin(fx.yaw), math.cos(fx.yaw), 0.0])
@@ -2315,6 +2373,12 @@ class Teacher:
         _ps, _ = self.site_for_part(pre, Rp)
         clear = self.pad_low_z_free(_ps, Rs, g.across_flats if self.grasp_kind == "head" else g.diameter) - top - 0.004
         uh_release = max(rest_uh + 0.001, (pre[2] + g.under_head_x) - clear + release_lift)
+        if press:
+            # pads' lowest corner head_press_clear over the seated head's top: after the drop the closing pads pass
+            # over the head and press it from straight above
+            pad_low_pre = clear + top + 0.004
+            uh_press = (pre[2] + g.under_head_x) - (pad_low_pre - (rest_uh + g.head_height + self.cfg.head_press_clear))
+            uh_release = max(uh_release, uh_press)
         tgt = centre_for(uh_release)
         # descend watching progress (proprio: the live site stops while the command goes on); on a stall the tip is
         # on the bore's rim or wall: back up 3 mm and try small offsets around the axis
@@ -2428,6 +2492,9 @@ class Teacher:
         # only to the shank (M30: 44 mm vs 53 mm corners) the pads catch the head on the way up and pull the bolt
         # back out of its bore.
         rel_w = g.across_flats if self.grasp_kind == "head" else max(g.diameter, g.across_flats * 2 / math.sqrt(3) + 0.002)
+        if press and tip_z < top - 0.01:
+            yield from self.release_press(name, rest_uh + g.head_height)
+            return
         yield from self.release(rel_w, back=-0.06 * Rs[:, 2], n_wait=self.cfg.release_wait + 2)
         if self.cfg.press_seat and not self.inhand_reliable and tip_z < top - 0.02:
             yield from self.press_head(name, np.asarray(self._corrected(tgt)[:2], float), rest_uh + g.head_height)
@@ -2444,6 +2511,81 @@ class Teacher:
                 yield from self.press_head(name, np.asarray(self._corrected(tgt)[:2], float),
                                            rest_uh + g.head_height, v=self.cfg.press_chamfer_v,
                                            depth=self.cfg.press_chamfer_depth, slow_from=0.004)
+
+    def _head_press_ok(self, name: str, seat, on: str = "") -> bool:
+        """head_press gate: a head grasp of a listed kit into a hole, no washer; a single goal, or the last goal in
+        execution order of a task whose goals are all bolts into holes; no bigger bolt near the seat."""
+        cfg = self.cfg
+        if not cfg.head_press or on or seat is None or getattr(seat, "kind", "") != HOLE \
+                or getattr(self, "grasp_kind", "") != "head" or name not in self.s.parts:
+            return False
+        g = self.s.parts[name].kit
+        if g.shape != "bolt" or g.kit_id not in [k for k in cfg.head_press_kits.replace("+", ",").split(",") if k]:
+            return False
+        goals = list(self.s.goals)
+        if len(goals) > 1:
+            alias = getattr(self, "alias", {})
+            order = getattr(self, "_order_parts", None) or [x.part for x in goals]
+            if alias.get(order[-1], order[-1]) != name:
+                return False
+            for x in goals:
+                st = self.s.seats.get(x.seat) if x.seat else None
+                p = self.s.parts.get(alias.get(x.part, x.part))
+                if x.on or st is None or st.kind != HOLE or p is None or p.shape != "bolt":
+                    return False
+        c = np.asarray(seat.xy, float)[:2]
+        for n, p in self.s.parts.items():
+            if n != name and p.shape == "bolt" and p.kit.diameter > g.diameter + 1e-4 \
+                    and float(np.linalg.norm(np.asarray(p.pos, float)[:2] - c)) < cfg.head_press_bigger_r:
+                self.trace.events.append(f"{self.step}: {name} no head press ({n} is bigger and near the seat)")
+                return False
+        return True
+
+    def release_press(self, name: str, head_top: float) -> Iterator[Action]:
+        """head_press: open just clear of the head's flats for head_press_rel_steps (no wait, no back-off), then
+        close the pads to head_press_close over the dropped head and press head_press_depth past its seated top
+        (`head_top`) with the pads' level lower edges, hold, lift 2 cm and open. The touch lands inside the
+        success hold, so the episode cannot end on a bolt leaning in its chamfer."""
+        cfg = self.cfg
+        g = self.s.parts[name].kit
+        self._set_phase(f"release:{self.held}")
+        gw = self.r.grip_for_gap(g.across_flats + cfg.head_press_open)
+        for _ in range(max(1, cfg.head_press_rel_steps)):
+            yield from self._emit(np.zeros(6), gw)
+        if self.held:
+            pp, Rp = self.part_from_site(*self.r.site_live())
+            self.placed[self.held] = (self.step, pp, Rp)
+        self.src.hint(Hint.RELEASED, self.held or "", self.step)
+        self.held, self.T_sp = None, None
+        self._hold_read = None
+        self._held_onedge = None
+        self._soft_close = None
+        self._set_phase(f"press:{name}")
+        p0, R0 = self.site_cmd()
+        x = np.array([0.0, 0.0, 1.0 if R0[2, 0] >= 0 else -1.0])      # site x along the (vertical) bolt axis
+        zh = np.array([R0[0, 2], R0[1, 2], 0.0])
+        if float(np.linalg.norm(zh)) > 0.5:
+            z = zh / float(np.linalg.norm(zh))
+            R1 = np.column_stack([x, np.cross(z, x), z])                 # same heading, pads' long edges level
+        else:
+            R1 = R0
+        gc = self.r.grip_for_gap(cfg.head_press_close)
+        low0 = self.pad_low_z_free(p0, R1, cfg.head_press_close)
+        def at(zl):  # noqa: E306
+            return (np.array([p0[0], p0[1], p0[2] + zl - low0]), R1)
+        if cfg.head_press_over > 0:
+            yield from self.move(at(head_top + cfg.head_press_over), 0.03, grip=gc, tol_p=0.0005, tol_r=0.01,
+                                 max_steps=2)
+        yield from self.move(at(head_top - cfg.head_press_depth), cfg.head_press_v, grip=gc, tol_p=0.0005, tol_r=0.01,
+                             max_steps=4)
+        yield from self.hold(max(0, cfg.head_press_hold), gc)
+        # lift with the pads still nearly closed (they cannot grip the head), then open: opening on the head's top
+        # face would drag it sideways
+        yield from self.move(at(head_top + 0.02), cfg.v_near, grip=gc, tol_p=0.002, tol_r=0.03, max_steps=6)
+        go = self.r.grip_for_gap(g.across_flats + cfg.release_margin)
+        yield from self.gripper(go, max_steps=6)
+        yield from self.move(at(head_top + 0.05), cfg.v_near, grip=go, tol_p=0.005, tol_r=0.05, max_steps=20)
+        self.trace.events.append(f"{self.step}: {name} head press done")
 
     def _probe_gate_offset(self, seat, ax_xy: np.ndarray, learned_now: bool = False) -> tuple[float, float]:
         """(distance of the probed bore axis from the seat estimate, the gate it is held to). probe_gate_fresh off:
@@ -2614,6 +2756,12 @@ class Teacher:
         tip = b.point(bk.tip_x)
         c = np.array([under[0], under[1], float(under[2]) + 0.5 * g.thickness + 0.002])
         pre_z = float(tip[2]) + 0.5 * g.thickness + 0.015
+        if self.cfg.wob_rel_port:
+            if bk.length <= self.cfg.wob_rel_long + 1e-6:
+                if self.cfg.wob_rel_short >= 0:
+                    c[2] = float(under[2]) + 0.5 * g.thickness + self.cfg.wob_rel_short
+            elif self.cfg.wob_rel_thread >= 0:
+                c[2] = float(tip[2]) - self.cfg.wob_rel_thread
         if self.cfg.wob_low_release and not self.inhand_reliable:
             c[2] -= self.cfg.wob_low_dz_thin if g.thickness < 0.004 else self.cfg.wob_low_dz_thick
 
@@ -2732,13 +2880,18 @@ class Teacher:
             # over a shank (2 mm play): watch for a stall on the shank tip, then back up and try offsets around it
             tries = [(0.0, 0.0)] + [(r * math.cos(a), r * math.sin(a)) for r in (0.0015, 0.003)
                                     for a in np.linspace(0, 2 * math.pi, 6, endpoint=False)]
+            if self.cfg.wob_rel_port and self.cfg.wob_rel_pady:
+                ys = (Rp @ self.T_sp[1].T)[:, 1]
+                tries = [(ox - self.cfg.wob_rel_pady * float(ys[0]), oy - self.cfg.wob_rel_pady * float(ys[1]))
+                         for ox, oy in tries]
             for k, (ox, oy) in enumerate(tries):
                 dxy = np.array([ox, oy, 0.0])
                 if k:
                     yield from self.move(lambda: self.site_for_part(self._corrected(pre) + dxy, Rp), self.cfg.v_near,
                                          grip=0.0, tol_p=0.0015, tol_r=0.01, max_steps=40)
                 yield from self.descend_watch(
-                    lambda: self.site_for_part(self._corrected(np.array([*xy(), c[2]])) + dxy, Rp), self.cfg.v_fine)
+                    lambda: self.site_for_part(self._corrected(np.array([*xy(), c[2]])) + dxy, Rp), self.cfg.v_fine,
+                    comply_gain=self.cfg.wob_rel_comply if (self.cfg.wob_rel_port and base) else None)
                 if self.last_descend:
                     break
                 if float(self.pose(name)[0][2]) < pre[2] - 0.02:   # past the shank tip: it is on, let go
@@ -2747,10 +2900,11 @@ class Teacher:
                 if self.out_of_time():
                     self.trace.events.append(f"{self.step}: {name} out of steps: let go on the shank")
                     break
-        if self.cfg.release_unload and track_xy is None and not base:
+        wob = bool(self.cfg.wob_rel_port and base)
+        if self.cfg.release_unload and ((track_xy is None and not base) or (wob and self.cfg.wob_rel_unload)):
             yield from self._unload()
         yield from self.release(g.width, back=np.array([0, 0, release_up]), n_wait=self.cfg.release_wait,
-                                guided=track_xy is None and not base)
+                                guided=(track_xy is None and not base) or (wob and self.cfg.wob_rel_guided))
 
     def _unload(self) -> Iterator[Action]:
         """(release_unload) The commanded site pose is held far from the live wrist by a contact (the pads on the block):
@@ -3950,6 +4104,7 @@ class Teacher:
             yield from self._find_missing_goals()
             self.want_kit = {g.part: self.s.parts[g.part].kit_id for g in self.s.goals if g.part in self.s.parts}
         goals = self.order_goals()
+        self._order_parts = [g.part for g in goals]      # head_press: the last goal in execution order
         self._pos0 = {n: np.array(p.pos, float) for n, p in self.s.parts.items()}   # step-0 estimates (ordered_look_first)
         self._goals_at_start = bool(goals)     # the judge-time wrapper restarts a controller that began with none
         self._round = 0
