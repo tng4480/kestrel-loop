@@ -1,6 +1,9 @@
 # GHOST teacher-line submission (judge-time package)
 
-Entry point `policy.teacher:TeacherPolicy` (`manifest.json`, contract v0). This folder is copied to its own public
+Entry point `serve.py` (program form, `manifest.json`, contract v0, schema 3): it serves the same
+`policy.teacher:TeacherPolicy` behind a copy of the image's class server with HTTP/1.1 keep-alive and TCP_NODELAY
+(one TCP connection per repetition instead of one per /act; see the `serve.py` docstring). To go back to the class
+form, set `"entry_point": "policy.teacher:TeacherPolicy"`. This folder is copied to its own public
 repo by `tools/build_teacher_submission.py`; nothing here may import `rc.*`, the engine or MuJoCo.
 
 | Path | What |

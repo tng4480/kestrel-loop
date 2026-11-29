@@ -430,6 +430,13 @@ class TeacherConfig:
     press_chamfer_max_step: int = 850       # no press later in the episode than this step
     verify_seat: bool = True    # sub7-build: on. an insertion that never dropped in is not 'placed' on the hand's estimate alone: the
                                 # cameras must see it in the seat, else the goal is re-opened
+    # audit #13 (flag, default off): a lay-down for a re-grasp let go through release(), which recorded it in `placed`;
+    # do_goal then spent the verify look on it, _verify_seat (on a stale _insert_stalled) set the lay-down pose aside
+    # in _reopened, and the next grasp miss restored it as 'placed' (_misread): the goal counted done with the bolt
+    # on the table. On: a lay-down is not recorded in `placed`, do_goal skips the hold / verify look / seat check
+    # after it (and undoes a seat offset this insertion learned, as _verify_seat's re-open did), and
+    # _insert_stalled is reset at the start of every placement.
+    laydown_not_placed: bool = True  # sub19: on (audit #13 A/B +0.55 [-0.17,+1.68], rescues a b&n eval stall)
     # watchdog (issue #46): the engine ends a repetition HOLD_STEPS (6) steps after every goal is met, so a teacher
     # still being stepped some steps after it parked knows that some goal is NOT met. Instead of idling to the step
     # limit: wrist re-look at every goal's seat, re-open the goals the fresh look does not confirm (own placement no
@@ -2179,6 +2186,9 @@ class Teacher:
         yield from self.move(lambda: self.site_for_part(land, Rp), self.cfg.v_near, grip=0.0, tol_p=0.002,
                              tol_r=0.03, settle=0.01, max_steps=60)
         yield from self.release(g.diameter, back=np.array([0, 0, 0.06]), n_wait=self.cfg.release_wait)
+        if self.cfg.laydown_not_placed:
+            self.placed.pop(name, None)        # audit #13: let go on the table for a re-grasp, not placed
+            self._laid_down = name             # do_goal: no verify look on a lay-down
 
     def descend_watch(self, target: Callable[[], tuple[np.ndarray, np.ndarray]], v: float,
                       max_steps: int = 120, comply_gain: float | None = None) -> Iterator[Action]:
@@ -3174,6 +3184,11 @@ class Teacher:
             self._hold_read = self._reading()          # hold_check: the reading a secure hold gives
             self._reopened.pop(name, None)             # really held: the re-open was right
             # -------- place
+            if self.cfg.laydown_not_placed:
+                # audit #13: a stall flag left by an earlier insertion must not send this placement to _verify_seat
+                self._insert_stalled.pop(name, None)
+                self._laid_down = None
+                lf0 = getattr(self, "_learned_from", None)
             try:
                 yield from self._place(goal, name, g, seat)
             except Dropped:
@@ -3182,6 +3197,16 @@ class Teacher:
                 self.placed.pop(name, None)
                 yield from self.gripper(self.preshape(g.width), max_steps=16)
                 yield from self.relook(name, force=True)
+                continue
+            if self.cfg.laydown_not_placed and getattr(self, "_laid_down", None) == name:
+                # laid down for a re-grasp: not placed, nothing to verify; the next attempt grasps it from a fresh look
+                self._laid_down = None
+                lf = getattr(self, "_learned_from", None)
+                if lf is not None and lf is not lf0 and lf[0] == name:
+                    self._fix_corr = lf[1]     # the seat this insertion 'found' was not its seat (as _verify_seat does)
+                    self._learned_from = None
+                    self.trace.events.append(f"{self.step}: {name} search offset undone (laid down, not seated)")
+                self.trace.events.append(f"{self.step}: {name} laid down, not placed: no verify look")
                 continue
             yield from self.hold(6)
             yield from self.lift(0.05)
