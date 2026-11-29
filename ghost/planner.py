@@ -22,6 +22,7 @@ Grounding resolves relative words against the parts actually seen: "smaller bolt
 from __future__ import annotations
 
 import math
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -698,6 +699,28 @@ def _pair_washer_bolt(out: Plan, parts: list[dict], seats: dict) -> None:
     """A washer and a bolt going to the same hole: the washer goes first and the bolt goes through it (a washer
     can't go over a seated bolt). A bolt aimed at a hole that already has a washer on it goes through that washer."""
     moved = {g.part for g in out.goals}
+    if os.environ.get("RC_BOLT_ON_WASHER", "1") != "0":
+        # audit #5 (default on; RC_BOLT_ON_WASHER=0 is the old plan): "put the bolt on (top of) the washer" with the
+        # washer going over a hole is the bolt through that washer into the hole. Left as "on:<w>" the judged
+        # converter (Estimator._plan) gives the bolt no seat and the teacher's _place raises on it.
+        for gb in list(out.goals):
+            if _kind(parts[gb.part]) != "bolt" or not gb.dest.startswith("on:"):
+                continue
+            try:
+                w = int(gb.dest.split(":", 1)[1])
+            except ValueError:
+                continue
+            gw = next((g for g in out.goals if g.part == w and _kind(parts[w]) == "washer"
+                       and (g.dest.startswith("over:bore_") or g.dest.startswith("bore_"))), None)
+            if gw is None:
+                continue
+            seat = gw.dest.split(":", 1)[1] if gw.dest.startswith("over:") else gw.dest
+            ib = out.goals.index(gb)
+            out.goals[ib] = Goal(gb.part, f"through:{seat}:{w}", gb.mention)
+            iw = out.goals.index(gw)
+            if iw > ib:
+                out.goals.insert(ib, out.goals.pop(iw))
+            out.notes.append(f"bolt {gb.part} on washer {w}: through it in {seat}")
     for k, gb in enumerate(list(out.goals)):
         if _kind(parts[gb.part]) != "bolt" or not gb.dest.startswith("bore_"):
             continue
