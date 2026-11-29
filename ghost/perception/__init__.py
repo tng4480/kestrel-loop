@@ -21,6 +21,7 @@ import base64
 import io
 import math
 import os
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -223,6 +224,11 @@ class Estimator:
                 # second look a few steps into the descent: the arm has re-aimed on the first correction, so the
                 # part sits nearer the image centre and larger in it
                 self.followup = (part, step + self.followup_steps)
+            elif ev == "replan":
+                # teacher ordered_look_first: a goal's part was not found at step 0 (plan_missing): look again with
+                # every camera, then plan the instruction again on the parts known now
+                self._full(obs, step, first=False)
+                self._replan_missing(step)
             elif ev in ("verify", "verify_sc"):
                 self._full(obs, step, first=False)              # re-classify (a seated bolt now stands in its hole)
                 if part in self.state.parts and part != self.held:
@@ -782,6 +788,8 @@ class Estimator:
             goals, ordered = self._plan(obs, named, seats)
             self.state = self.FS.FastenerState(step, str(obs.get("task_id") or ""), named, seats, fix, goals, ordered)
             self.state.extra["order_cue"] = getattr(self, "_order_cue", "")   # teacher soft_then (#80)
+            self.state.extra["plan_missing"] = int(getattr(self, "_plan_missing", 0))   # teacher ordered_look_first
+            self.state.extra["plan_missing_kinds"] = list(getattr(self, "_plan_missing_kinds", []))
         else:
             named = self._match(parts, self.state.parts)
             keep = dict(self.state.parts)
@@ -818,7 +826,35 @@ class Estimator:
                 goals.append(FS.GoalState(names[g.part], g.dest, pose=getattr(g, "pose", "")))
         self.log.append({"step": 0, "kind": "plan", "goals": [(g.part, g.seat, g.on) for g in goals], "notes": p.notes})
         self._order_cue = getattr(p, "order_cue", "")
+        # mentions the planner found no part (or destination) for: "no nut for '20 mm nut'" (ordered_look_first)
+        kinds = [m.group(1) for m in (re.match(r"no (nut|bolt|washer) for '", n) for n in p.notes) if m]
+        self._plan_missing, self._plan_missing_kinds = len(kinds), kinds
+        self._plan_instr = str(obs.get("instruction") or "")
         return goals, bool(p.ordered)
+
+    def _replan_missing(self, step: int) -> None:
+        """Plan the instruction again on the parts known now (a part missed at step 0 may be seen by now). Only a
+        plan that keeps every current goal's part and finds one for more mentions replaces the goals: the old goal
+        objects stay (goal-view fixes), the new ones are added in the plan's order."""
+        st = self.state
+        miss0 = int(getattr(self, "_plan_missing", 0))
+        kinds0 = list(getattr(self, "_plan_missing_kinds", []))
+        if st is None or not miss0 or not getattr(self, "_plan_instr", ""):
+            return
+        parts = {k: v for k, v in st.parts.items() if k != self.held}
+        goals, ordered = self._plan({"instruction": self._plan_instr}, parts, st.seats)
+        miss1 = int(self._plan_missing)
+        old = {g.part: g for g in st.goals}
+        if miss1 < miss0 and len(goals) > len(old) and all(g.part in {n.part for n in goals} for g in st.goals):
+            merged = [old.get(g.part, g) for g in goals]
+            self.state = replace(st, goals=merged, ordered=ordered)
+            self.state.extra["plan_missing"] = miss1
+            self.state.extra["plan_missing_kinds"] = list(self._plan_missing_kinds)
+            self.log.append({"step": step, "kind": "replan", "goals": [(g.part, g.seat, g.on) for g in merged],
+                             "missing": [miss0, miss1]})
+        else:
+            self._plan_missing, self._plan_missing_kinds = miss0, kinds0
+            self.log.append({"step": step, "kind": "replan_none", "missing": [miss0, miss1]})
 
     def _wrist_relook(self, obs: dict, step: int, name: str) -> bool:
         """Re-measure one part from the wrist camera alone. The detector's 2D keypoints are cast as rays from the
