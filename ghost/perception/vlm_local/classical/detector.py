@@ -1623,13 +1623,6 @@ class _YOLOPartDetector:
         self.weights_path = weights_path
         self.classes_path = classes_path
         self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        if os.environ.get("RC_FP32_STRICT", "0") == "1":
-            # RC_FP32_STRICT=1 (default off): no TF32 in matmul / cuDNN and deterministic cuDNN kernels, so the
-            # detector's boxes do not depend on the GPU generation's fast-math choices (judging-GPU numerics study)
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
-            torch.backends.cudnn.benchmark = False
-            torch.backends.cudnn.deterministic = True
         self.model = YOLO(str(weights_path), task="pose")
 
         raw_spec = None

@@ -694,15 +694,6 @@ def _fit_fixture_pose(
     return best_pose, conf
 
 
-def _calib_wide2() -> bool:
-    """RC_CALIB_WIDE2=1 (eval-profile robustness, default off): the engine allows tripod shifts up to +-5 cm per
-    axis (public: +-1.5 cm). The default fit is bounded at +-40 mm / +-4.5 deg, starts its position search at zero
-    and has a 20 mm position prior, so a 4-5 cm shift is explained by rotation and mis-triangulates every part
-    (step-0 grasp aim 4 -> 25 mm median at +-5 cm). WIDE2: position seeds on a +-CALIB_W2_SEED grid in the coarse
-    stage, bounds +-65 mm / +-6 deg, a wider position prior (CALIB_W2_PSIG)."""
-    return os.environ.get("RC_CALIB_WIDE2", "0") != "0"  # sub16w: default on (+1.74 [+0.04,+3.80], #230)
-
-
 def _calibrate_side_camera(
     img: np.ndarray,
     cam_name: str,
@@ -714,10 +705,6 @@ def _calibrate_side_camera(
     H, W = img.shape[:2]
     f = 0.5 * H / math.tan(math.radians(SIDE_CAMERA_FOVY) * 0.5)
     cx, cy = 0.5 * W, 0.5 * H
-    wide2 = _calib_wide2()
-    psig = float(os.environ.get("RC_CALIB_W2_PSIG", "0.05")) if wide2 else 0.020
-    pmax = 0.065 if wide2 else 0.040
-    rmax = math.radians(6.0 if wide2 else 4.5)
 
     soft_fix, soft_tbl, grad_fine, grad_coarse = maps
     tbl_pts, tbl_ins = _table_border_samples()
@@ -775,52 +762,40 @@ def _calibrate_side_camera(
             pt_sc = np.where(ok, np.clip(s_in - s_out, -0.6, 2.0) + 0.025 * np.clip(ge, 0.0, 60.0), 0.0)
             total += 1.7 * (pt_sc.sum(axis=-1) / np.maximum(ok.sum(axis=-1), 1))
 
-        prior = 0.5 * (np.sum((dpos_b / psig) ** 2, axis=-1) + np.sum((drot_b / math.radians(2.2)) ** 2, axis=-1))
+        prior = 0.5 * (np.sum((dpos_b / 0.020) ** 2, axis=-1) + np.sum((drot_b / math.radians(2.2)) ** 2, axis=-1))
         return total - 0.03 * prior
 
     ang = np.radians(np.linspace(-1.8, 1.8, 5))
     rx, ry, rz = np.meshgrid(ang, ang, ang, indexing="ij")
     drot_grid = np.stack([rx.ravel(), ry.ravel(), rz.ravel()], axis=-1)
     dpos_grid = np.zeros_like(drot_grid)
-    if wide2:
-        seed = float(os.environ.get("RC_CALIB_W2_SEED", "0.04"))
-        pv = np.array([-seed, 0.0, seed])
-        px, py, pz = np.meshgrid(pv, pv, pv, indexing="ij")
-        pgrid = np.stack([px.ravel(), py.ravel(), pz.ravel()], axis=-1)
-        pgrid = pgrid[np.any(pgrid != 0.0, axis=1)]
-        ang3 = np.radians(np.linspace(-1.8, 1.8, 3))
-        ax_, ay_, az_ = np.meshgrid(ang3, ang3, ang3, indexing="ij")
-        rgrid = np.stack([ax_.ravel(), ay_.ravel(), az_.ravel()], axis=-1)
-        dpos_grid = np.concatenate([dpos_grid, np.repeat(pgrid, len(rgrid), axis=0)])
-        drot_grid = np.concatenate([drot_grid, np.tile(rgrid, (len(pgrid), 1))])
     scs = eval_cam_batch(dpos_grid, drot_grid, grad_coarse, 3.5)
-    top2 = np.argsort(scs)[-(3 if wide2 else 2):][::-1]
+    top2 = np.argsort(scs)[-2:][::-1]
 
     best_dp = np.zeros(3)
     best_dr = drot_grid[top2[0]].copy()
     best_sc = -1e9
     for idx in top2:
-        dp = dpos_grid[idx].copy()
+        dp = np.zeros(3)
         dr = drot_grid[idx].copy()
         sc = float(eval_cam_batch(dp[None], dr[None], grad_fine, 2.5)[0])
-        steps = (((math.radians(0.8), 0.020),) if wide2 else ()) + (
+        for r_step, p_step in (
             (math.radians(0.55), 0.010),
             (math.radians(0.25), 0.005),
             (math.radians(0.11), 0.0025),
             (math.radians(0.045), 0.001),
-        )
-        for r_step, p_step in steps:
+        ):
             for _ in range(4):
                 dps, drs = [], []
                 for ax in range(3):
                     for sgn in (-1.0, 1.0):
                         r2 = dr.copy()
                         r2[ax] += sgn * r_step
-                        if abs(r2[ax]) <= rmax:
+                        if abs(r2[ax]) <= math.radians(4.5):
                             dps.append(dp); drs.append(r2)
                         p2 = dp.copy()
                         p2[ax] += sgn * p_step
-                        if abs(p2[ax]) <= pmax:
+                        if abs(p2[ax]) <= 0.040:
                             dps.append(p2); drs.append(dr)
                 dps_a, drs_a = np.array(dps), np.array(drs)
                 c_scs = eval_cam_batch(dps_a, drs_a, grad_fine, 2.5)

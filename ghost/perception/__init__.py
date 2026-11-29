@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import base64
 import io
-import json
 import math
 import os
 import re
@@ -72,28 +71,6 @@ BLOCK_TOP_Z, BLOCK_X, HALF_FOOTPRINT = 0.115, (-0.026, 0.125), (0.125, 0.115)
 # Recalibrated 28 Nov 15:50 for the 157.5 deg tool mount (current engine, det_real_v3, 26 stand-ins x seeds 0-3):
 # the old values (nut 3.9/2.4, washer 3.8/0 mm) were fitted to the unrotated wrist view and added 5-6 mm.
 WRIST_BIAS_M = {"nut": (-0.0018, -0.0003), "washer": (-0.0009, -0.0042)}
-# RC_WRIST_BIAS selects the table applied in _wrist_relook (read per call): "legacy" (default, the 15:50 det_real_v3
-# fit above), "off" (no correction: the raw detector estimate), "refit" (WRIST_BIAS_REFIT_M, measured for the shipped
-# det_alex_v1 by tools/wrist_bias_measure.py). RC_WRIST_BIAS_JSON='{"nut": [dx, dy], "washer": [dx, dy]}' (metres)
-# overrides the refit table.
-# Refit 29 Nov 01:00 (det_alex_v1, 2,707 looks, residual means washer +0.11/+0.22 mm, nut +0.04/-0.13 mm): ~0, so
-# "refit" is practically "off".
-WRIST_BIAS_REFIT_M = {"nut": (-0.00004, 0.00013), "washer": (-0.00011, -0.00022)}
-
-
-def wrist_bias_table() -> dict:
-    mode = os.environ.get("RC_WRIST_BIAS", "legacy").strip().lower()  # sub14L: legacy (bias off regressed the camera A/B: -1.81 pooled)
-    if mode in ("off", "0", "none"):
-        return {}
-    if mode == "refit":
-        raw = os.environ.get("RC_WRIST_BIAS_JSON", "").strip()
-        if raw:
-            try:
-                return {k: (float(v[0]), float(v[1])) for k, v in json.loads(raw).items()}
-            except (ValueError, TypeError, IndexError, AttributeError):
-                pass
-        return WRIST_BIAS_REFIT_M
-    return WRIST_BIAS_M
 # A wrist re-look moves a part only when it disagrees with the current estimate by more than this: since the step-0
 # estimate (both tripods + the home wrist view, det_real_v3) is 1.4-6 mm and a single re-look is noisier (sd 3-8 mm),
 # the re-look is a change detector (pushed parts, missed grasps), not a refinement. Orientation updates still apply.
@@ -259,6 +236,7 @@ class Estimator:
         self._size_votes: dict[str, str] = {}
         self._edge_axis: dict[str, tuple[np.ndarray, np.ndarray]] = {}   # on-edge nut -> (fitted axis, xy) (#74)
         self._expect: dict[str, np.ndarray] = {}   # pushed nut -> xy (obs frame) where the teacher expects it (#121)
+        self._relook_r: dict[str, float] = {}      # grasp_memory: inflated wrist search radius for the next hover
         self._open_claim = None   # part -> kit the last wrist measurement favoured (resize needs two)
         self.followup: tuple[str, int] | None = None
         self.followup_steps = 8
@@ -284,6 +262,7 @@ class Estimator:
         self._order_cue = ""
         self._plan_missing, self._plan_missing_kinds, self._plan_instr = 0, [], ""
         self.relook_along = None
+        self._relook_r = {}
 
     # ----------------------------------------------------------------- public
     def hint(self, event: str, part: str, step: int) -> None:
@@ -302,6 +281,13 @@ class Estimator:
             except ValueError:
                 pass
             return
+        if event.startswith("radius:"):
+            # grasp_memory: inflate the next wrist re-look search radius after a missed grasp (failure-gated)
+            try:
+                self._relook_r[part] = float(event[7:])
+            except ValueError:
+                pass
+            return
         self.pending.append((event, part, step))
         if event == "grasped":
             self.held = part
@@ -315,6 +301,7 @@ class Estimator:
             self._size_votes = {}
             self._edge_axis = {}
             self._expect = {}
+            self._relook_r = {}
             self._open_claim = None
             if EPISODE_RESET:
                 self._reset_episode()
@@ -328,6 +315,7 @@ class Estimator:
                 if not self._wrist_relook(obs, step, part):
                     self._full(obs, step, first=False)          # the part moved (a missed grasp knocks it): find it
                     self._wrist_relook(obs, step, part)
+                self._relook_r.pop(part, None)
                 # second look a few steps into the descent: the arm has re-aimed on the first correction, so the
                 # part sits nearer the image centre and larger in it
                 self.followup = (part, step + self.followup_steps)
@@ -984,7 +972,8 @@ class Estimator:
             self.log.append({"step": step, "kind": "relook_error", "part": name, "error": repr(exc)})
             return False
         cur = self.state.parts[name]
-        radius = 0.08
+        extra_r = float(getattr(self, "_relook_r", {}).get(name, 0.0))
+        radius = max(0.08, extra_r)
         exp = self._expect.pop(name, None)
         if exp is not None and cur.shape == "nut":
             # #121: look for the pushed nut where the teacher predicts it landed, lying flat (the track itself still
@@ -1041,8 +1030,13 @@ class Estimator:
             if anchor is None:
                 continue
             dist = float(np.linalg.norm(anchor[:2] - cur.pos[:2]))
+            if extra_r > 0.08 and dist > 0.08 and any(
+                    o != name and op.shape == cur.shape and float(np.linalg.norm(anchor[:2] - op.pos[:2])) < 0.03
+                    for o, op in self.state.parts.items()):
+                continue
             same = d.class_name == cur.kit_id
-            if dist - (0.01 if same else 0.0) < bd:
+            bonus = 0.04 if (extra_r > 0.08 and same) else (0.01 if same else 0.0)
+            if dist - bonus < bd:
                 best, bd = (d, pts, anchor), dist
         if best is None:
             self.log.append({"step": step, "kind": "relook_nomatch", "part": name, "n_dets": len(dets),
@@ -1153,8 +1147,7 @@ class Estimator:
         # Measured camera-frame bias of the detector's centre keypoint for flat nuts and washers (pack engine, wrist at
         # 0.14-0.22 m, random gripper yaw, tools/test_fastener_source.py --random-yaw): the estimate sits ~3.9 mm
         # toward image-left (and ~2.4 mm image-down for nuts). Undo it in the camera frame so it follows the gripper.
-        bias = wrist_bias_table().get(cur.shape) if cls in (FS.FLAT, "") else None
-        raw_xy = [round(float(pos[0]), 5), round(float(pos[1]), 5)]
+        bias = WRIST_BIAS_M.get(cur.shape) if cls in (FS.FLAT, "") else None
         if bias is not None:
             right, up = np.asarray(cam.mat, float)[:, 0].copy(), np.asarray(cam.mat, float)[:, 1].copy()
             right[2] = up[2] = 0.0
@@ -1184,7 +1177,6 @@ class Estimator:
                              "goals": [(g.part, g.seat) for g in goals]})
         self.state = replace(self.state, parts=parts, goals=goals)
         self.log.append({"step": step, "kind": "relook", "part": name, "moved_m": round(float(np.linalg.norm(pos[:2] - cur.pos[:2])), 4),
-                         "raw_xy": raw_xy, "kp0": pts[0] is not None, "cls": str(cls),
                          "wrist_cls": d.class_name, "wrist_conf": round(float(d.conf), 3), "kit": cur.kit_id,
                          **({"fit": {"edge_iou": round(fit["edge_iou"], 3), "flat_iou": round(fit["flat_iou"], 3),
                                      "axis": [round(float(v), 3) for v in fit["axis"]]}} if fit is not None else {})})
