@@ -230,6 +230,20 @@ class TeacherConfig:
                                       # landing spot (pivot + (t + af) / 2 along the push), then further along the push;
                                       # not found at either: skip the goal this round (no grasps at the stale spot)
     onedge_reacq_far: float = 0.03    # second look this far past the predicted landing spot, along the push (m)
+    # topple port (#7): each off by default, on only after its paired A/B
+    # push_fold_look: after an on-edge nut push, no separate wrist look(s) at the landing spot: the 'expect' hint
+    # (predicted landing xy) rides on the next grasp's own hover look, which then matches the nut near that spot
+    push_fold_look: bool = False   # off: on top of push_quick +0.03 [-0.03, +0.10] (n=864), null
+    # push_quick: pushes close the fingers on the way to the start pose (not standing still), start 18 mm (not 30)
+    # short of the part, lift 6 cm (not 8) and hold 4 steps (not 10) after the push
+    push_quick: bool = True   # on: census 27 families x 2 profiles x 16 seeds, two fresh seed sets, n=1728 paired:
+                              # +0.47 [+0.22, +0.73] (90% boot), -4.7 steps, successes 1690 -> 1697, no stops
+    # topple_prepass: multi-goal tasks: every push (on-edge nut, standing bolt to a hole) before the first placement
+    topple_prepass: bool = False   # off: +0.08 [-0.13, +0.32] (n=864), null
+    # laydown_spots: lay_down's landing spot from a fixed candidate list: 9 / 6 / 12 cm from the part, at 0, +-30 ..
+    # +-120 deg off the free direction, >= 7 cm from the other parts, >= 4 cm from the fixture footprint, inside
+    # x 0.35..0.85 / y -0.48..0.35; none: toward (0.62, -0.28) at 8..20 cm; none again: the old 7 cm free direction
+    laydown_spots: bool = False    # off: -0.03 [-0.20, +0.10] (n=864), 1 success lost, null
     centre_nut: int = 0  # speed-port: 0 (was 2: the pocket probe centres the nut by touch anyway; b&n -70 steps)
                             # camera sources, nut to a pocket: extra squeezes, wrist turned 60 deg each (each
                                 # halves the in-hand error along the pad width, which one squeeze leaves unknown)
@@ -581,6 +595,28 @@ class TeacherConfig:
     # deterministic, cov_bolt_through_washer s3500000-63 public + eval profile: +1.3 mm +0.83 [-0.03, +1.67] (n 128,
     # public +1.43 [+0.22, +2.61]), 0 new failures, 0 stops; -1.3 mm -1.86, +2.0 mm -1.34, +2.6 mm -4.14 (n 64 each).
     btw_inhand_z: float = 0.0013
+    # m30_lone_low (seat-port #3, flag): the M30x100 into its bore, when it is the only bolt among the plan's goals
+    # and goes straight in (no washer): head grasp with the pads' lower edge head_grasp_low_gap over the bearing face
+    # (the head_grasp_low pose, otherwise short bolts only), let go with the pads m30_low_clear over the block top,
+    # a gentle release (open to the head's corners + m30_low_rel_gap, back off m30_low_retreat straight up, then
+    # open over m30_low_open_steps steps).
+    # Camera A/B (paired, deterministic, s4100000-31 x public + eval profile, cov_bolt_m30_hole / v4_15 /
+    # cov_bolt_nut_washer): the rival's low grasp + 2 mm release -1.47 [-2.73, -0.16] (n 272), the release style
+    # alone -0.28 (the 6-step hold latches before the back-off matters). Releasing HIGHER with our head grasp wins:
+    # pads 9 mm over the block (was 4) +4.62 [+3.21, +6.14] (s4100400-31, n 192) and on fresh seeds s4100500-31
+    # +4.74 [+3.47, +6.12] (n 192, 0 new failures, 4 rescues, 0 stops); 2 mm -1.60, 0.5 mm -2.94, 6 mm +3.14,
+    # 12 mm +3.32, 15 mm +2.87. Shipped: m30_lone_low with m30_low_grasp off and m30_lone_clear 9 mm.
+    m30_lone_low: bool = True
+    m30_low_grasp: bool = False     # parts of m30_lone_low (A/B components): the low head grasp ...
+    m30_low_gentle: bool = True     # ... and the gentle release (m30_low_clear applies with the low grasp)
+    m30_lone_clear: float = 0.009   # m30_lone_low without the low grasp: pads this far over the block (0 = 4 mm)
+    m30_low_clear: float = 0.002
+    m30_low_rel_gap: float = 0.006
+    m30_low_retreat: float = 0.03
+    m30_low_open_steps: int = 4
+    # shank_inhand_y (flag, 0 = off): M30x100 held by the shank into a bore: held-part offset this far along site y.
+    # Camera A/B s4100000-31 (n 192): +0.68 mm +0.44 [-0.27, +1.37], -0.68 mm -0.01: null, off.
+    shank_inhand_y: float = 0.0
     verify_seat: bool = True    # sub7-build: on. an insertion that never dropped in is not 'placed' on the hand's estimate alone: the
                                 # cameras must see it in the seat, else the goal is re-opened
     # audit #13 (flag, default off): a lay-down for a re-grasp let go through release(), which recorded it in `placed`;
@@ -626,6 +662,15 @@ class TeacherConfig:
     # a lying one; then (1)-(3) again. A cell that failed is never executed again (a grasp that has no unblocked
     # variant left is not made); the memory is cleared when the goal is met. Nothing changes until the first miss.
     grasp_memory: bool = True  # sub19: on (PR #249, +0.50 [-0.08,+1.20], 3 rescues / 0 losses, zero-miss reps bit-identical)
+    # (flag) washer pick next to the fixture (truth diag 29 Nov, M33 onto a standing M30, seeds 3300200-223: every
+    # first-pick miss of a correctly located flat M33 had its centre 31-52 mm outside the fixture footprint, i.e. the
+    # rim 1-22 mm from the 115 mm block face, with the pads closing along the face normal: the outer pad lands on the
+    # block. Grasp memory turned the yaw only after 3-4 offset misses, and a parallel close then grasped it). On: a
+    # washer whose centre is within its radius + wash_wall_clear outside a footprint edge closes along that edge.
+    # Only for a washer going onto a standing bolt (fresh A/B 4200000+, CPU: on every washer pick it rescued one
+    # tray rep and lost one bolt-through-washer rep; on the washer-on-bolt picks 1 rescue, 0 new failures).
+    wash_wall_yaw: bool = True
+    wash_wall_clear: float = 0.035
     gm_shadow: bool = False         # measurement only: record the failed cells and count grasps that land in one,
                                     # change nothing (the base arm of an A/B, to count the repeats grasp_memory removes)
     gm_cell_xy: float = 0.01        # m, quantisation of the estimate xy
@@ -740,6 +785,7 @@ class Teacher:
         self._suspect_step: dict[str, int] = {} # part -> step it was last marked suspect
         self._stuck: dict[str, tuple[int, np.ndarray]] = {}  # goal part -> (rounds in a row suspect, spot)
         self._push_dir: dict[str, np.ndarray] = {}   # part -> horizontal push direction (stale_push)
+        self._fold_pend: set[str] = set()   # push_fold_look: pushed nuts no wrist look has seen since the push
         self.force_flat: set[str] = set()     # nuts read on edge after pushes that should have laid them flat
         self._touch_edge: dict[str, int] = {}  # touch_onedge pushes per part
         self._edge_abort: dict[str, int] = {}  # onedge_abort: aborted flat grasps per part
@@ -1396,6 +1442,7 @@ class Teacher:
                 yield from self.move(hover_pose, cfg.v_near, grip=g_open, tol_p=0.0, tol_r=0.0, max_steps=look)
             if short:
                 self._drop_followup(name)
+            getattr(self, "_fold_pend", set()).discard(name)   # push_fold_look: this look has seen it: the state again
         if self._onedge_abort_now(name):
             self._grasp_abort = name
             self._edge_abort[name] = self._edge_abort.get(name, 0) + 1
@@ -1982,7 +2029,8 @@ class Teacher:
                     s = max(s, g.tip_x + self.cfg.stand_grasp_frac * (g.under_head_x - g.tip_x))
             if on_head:
                 s = g.head_x + 0.5 * g.head_height - float(self.r.pad_half[0]) - 0.001
-                if self.cfg.head_grasp_low and g.length <= self.cfg.head_grasp_low_max_len + 1e-6:
+                if (self.cfg.head_grasp_low and g.length <= self.cfg.head_grasp_low_max_len + 1e-6) or \
+                        (getattr(self, "_m30_low", False) and self.cfg.m30_low_grasp):
                     # pad bottom edge just above the bearing face (the pads overhang the head's end): let go ~5 mm
                     # above its rest, still vertical, instead of ~35 mm (it lands leaning in the bore)
                     s = g.under_head_x + float(self.r.pad_half[0]) + self.cfg.head_grasp_low_gap
@@ -2041,18 +2089,43 @@ class Teacher:
         yield from self._grasp_at(name, *pose(), width=g.thickness, approach=DOWN, track=pose,
                                   gm_yaw=(0.0, math.pi))     # pads on the end faces: only the other side is the same grasp
 
-    def pick_washer(self, name: str) -> Iterator[Action]:
+    def pick_washer(self, name: str, wall: bool = False) -> Iterator[Action]:
         g = self.s.parts[name].kit
         cfg = self.cfg
 
         def pose():
             p, R = self.pose(name)
             _p, Rn = self.site_cmd()
-            Rs = self._topdown_R(Rn[:, 1])
+            closing = Rn[:, 1]
+            if cfg.wash_wall_yaw and wall:
+                along = self._wall_edge_dir(p[:2], 0.5 * g.outer_diameter + cfg.wash_wall_clear)
+                if along is not None:
+                    closing = along
+            Rs = self._topdown_R(closing)
             bottom = float(p[2]) - 0.5 * g.thickness
             return self._site_for_pad_tip(p, Rs, g.outer_diameter, max(self.s.table_z + 0.0008, bottom + 0.0008)), Rs
 
         yield from self._grasp_at(name, *pose(), width=g.outer_diameter, approach=DOWN, track=pose)
+
+    def _wall_edge_dir(self, xy: np.ndarray, clear: float) -> np.ndarray | None:
+        """`wash_wall_yaw`: world direction of the fixture footprint edge that xy lies within `clear` outside of (the
+        nearest such edge), or None (inside the footprint, or clear of every edge)."""
+        fx = getattr(self.s, "fixture", None)
+        if fx is None:
+            return None
+        c, sn = math.cos(fx.yaw), math.sin(fx.yaw)
+        dx, dy = float(xy[0]) - fx.x, float(xy[1]) - fx.y
+        lx, ly = c * dx + sn * dy, -sn * dx + c * dy
+        hx, hy = fx.half_footprint
+        ox, oy = abs(lx) - hx, abs(ly) - hy        # > 0: outside that pair of edges
+        if ox <= 0 and oy <= 0:
+            return None
+        best = None
+        if 0 < ox < clear and oy < clear:          # off an x end: the edge runs along the local y
+            best = (ox, np.array([-sn, c, 0.0]))
+        if 0 < oy < clear and ox < clear and (best is None or oy < best[0]):
+            best = (oy, np.array([c, sn, 0.0]))
+        return None if best is None else best[1]
 
     def pick_standing_bolt_coaxial(self, name: str) -> Iterator[Action]:
         """Bolt on its head, shank up: pads around the top of the shank, site pointing down the axis."""
@@ -2240,13 +2313,19 @@ class Teacher:
 
     def _stale_after_push(self, name: str) -> bool:
         """stale_push: a nut was pushed and the state still puts it within 1 cm of where it was before the push."""
-        if not self.cfg.stale_push or self.inhand_reliable or name not in self.pushed or name not in self._push_dir:
+        folded = name in getattr(self, "_fold_pend", ())
+        if not (self.cfg.stale_push or folded) or self.inhand_reliable or name not in self.pushed \
+                or name not in self._push_dir:
             return False
         if name in getattr(self, "_pred_refuted", ()):     # a grasp there missed (#132): believe the camera
             return False
         ps = self.s.parts.get(name)
         if ps is None or ps.shape != "nut":
             return False
+        if folded:
+            # push_fold_look: no wrist look since the push (the tripods' track can move a little and still read it
+            # on edge): the nut lies flat where the push put it, until the grasp's hover look has seen it
+            return True
         return float(np.linalg.norm(ps.pos[:2] - self.pushed[name][0][:2])) < 0.01
 
     def push_over_nut(self, name: str, fallback: bool = False) -> Iterator[Action]:
@@ -2294,6 +2373,12 @@ class Teacher:
         shift = 0.5 * (g.thickness + g.across_flats)
         z = self.s.table_z + 0.5 * g.thickness
         looks = [p[:2] + shift * d[:2], p[:2] + (shift + self.cfg.onedge_reacq_far) * d[:2]]
+        if self.cfg.push_fold_look:
+            # no look of its own: the next grasp's hover look (the source keeps the hint until it looks at this part)
+            self.src.hint(f"expect:{looks[0][0]:.4f},{looks[0][1]:.4f}", name, self.step)
+            self.__dict__.setdefault("_fold_pend", set()).add(name)
+            self.trace.events.append(f"{self.step}: {name} pushed: landing spot left to the grasp's hover look")
+            return
         for i, xy in enumerate(looks):
             if name not in self.s.parts:
                 return
@@ -2327,17 +2412,25 @@ class Teacher:
               ) -> Iterator[Action]:
         self._set_phase(f"push:{name}")
         reach = self.r.reach_for_gap(0.0) + float(self.r.pad_half[1])
+        if self.cfg.push_quick:
+            back = back - 0.012           # closed fingers 18 mm (not 30) short of the part's near face
         start = p - back * d
         end = p + fwd * d
         Rs = self._topdown_R(np.array([-d[1], d[0], 0.0]),       # pads side by side across the push line
                              p=np.array([end[0], end[1], z_tip + reach]))
-        yield from self.gripper(0.0, max_steps=20)      # real 2F-140 close: 13-16 steps, p90 19 (REAL_DATA_CHECK)
-        yield from self.go_high(0.0, np.array([start[0], start[1], z_tip + reach + 0.06]), Rs)
-        yield from self.move((np.array([start[0], start[1], z_tip + reach + 0.05]), Rs), self.cfg.v_fast, grip=0.0)
+        if self.cfg.push_quick:
+            # the fingers close on the way to the start (the wait after is only what is left of the close)
+            yield from self.go_high(0.0, np.array([start[0], start[1], z_tip + reach + 0.06]), Rs)
+            yield from self.move((np.array([start[0], start[1], z_tip + reach + 0.05]), Rs), self.cfg.v_fast, grip=0.0)
+            yield from self.gripper(0.0, max_steps=20)
+        else:
+            yield from self.gripper(0.0, max_steps=20)      # real 2F-140 close: 13-16 steps, p90 19 (REAL_DATA_CHECK)
+            yield from self.go_high(0.0, np.array([start[0], start[1], z_tip + reach + 0.06]), Rs)
+            yield from self.move((np.array([start[0], start[1], z_tip + reach + 0.05]), Rs), self.cfg.v_fast, grip=0.0)
         yield from self.move((np.array([start[0], start[1], z_tip + reach]), Rs), self.cfg.v_near, grip=0.0)
         yield from self.move((np.array([end[0], end[1], z_tip + reach]), Rs), 0.10, grip=0.0)
-        yield from self.lift(0.08)
-        yield from self.hold(10)
+        yield from self.lift(0.06 if self.cfg.push_quick else 0.08)
+        yield from self.hold(4 if self.cfg.push_quick else 10)
 
     # ================================================================ skills: placing
     def release(self, width: float, back: np.ndarray, n_wait: int = 6, guided: bool = False) -> Iterator[Action]:
@@ -2541,6 +2634,15 @@ class Teacher:
                 self.trace.events.append(f"{self.step}: {name} held offset {1000 * self.cfg.btw_inhand_z:+.1f} mm "
                                          f"along the site z (through-washer head grip)")
         press = self._head_press_ok(name, seat, on)
+        m30_low = bool(getattr(self, "_m30_low", False) and getattr(self, "grasp_kind", "") == "head" and not on)
+        if self.cfg.shank_inhand_y and g.kit_id == "bolt_m30x100" and not on \
+                and getattr(self, "grasp_kind", "") not in ("head", "coaxial") and self.T_sp is not None \
+                and getattr(self, "_shy_tsp", None) is not self.T_sp:
+            tp_, tR_ = self.T_sp
+            tp_ = np.asarray(tp_, float).copy()
+            tp_[1] += float(self.cfg.shank_inhand_y)
+            self.T_sp = (tp_, tR_)
+            self._shy_tsp = self.T_sp
         # headings for the (horizontal) site z: away from the robot along the fixture x first
         hx = np.array([math.cos(fx.yaw), math.sin(fx.yaw), 0.0])
         hy = np.array([-math.sin(fx.yaw), math.cos(fx.yaw), 0.0])
@@ -2613,7 +2715,9 @@ class Teacher:
         self._set_phase(f"insert:{name}")
         # lowest bearing-face height with the pads clear of the top face
         _ps, _ = self.site_for_part(pre, Rp)
-        clear = self.pad_low_z_free(_ps, Rs, g.across_flats if self.grasp_kind == "head" else g.diameter) - top - 0.004
+        clear = self.pad_low_z_free(_ps, Rs, g.across_flats if self.grasp_kind == "head" else g.diameter) - top - \
+            (self.cfg.m30_low_clear if m30_low and self.cfg.m30_low_grasp else
+             self.cfg.m30_lone_clear if m30_low and self.cfg.m30_lone_clear > 0 else 0.004)
         uh_release = max(rest_uh + 0.001, (pre[2] + g.under_head_x) - clear + release_lift)
         if press:
             # pads' lowest corner head_press_clear over the seated head's top: after the drop the closing pads pass
@@ -2744,6 +2848,20 @@ class Teacher:
         if press and tip_z < top - 0.01:
             yield from self.release_press(name, rest_uh + g.head_height)
             return
+        if m30_low:
+            self.trace.events.append(f"{self.step}: {name} m30 lone release (low grasp {self.cfg.m30_low_grasp}, "
+                                     f"gentle {self.cfg.m30_low_gentle})")
+        if m30_low and self.cfg.m30_low_gentle:
+            # gentle: unclamp just past the head's corners, lift the pads off straight up, then open (a full open
+            # swings the pads on their arc and nudges the head off-centre)
+            corners = g.across_flats * 2.0 / math.sqrt(3.0)
+            yield from self.release(corners + self.cfg.m30_low_rel_gap - self.cfg.release_margin,
+                                    back=np.array([0.0, 0.0, self.cfg.m30_low_retreat]), n_wait=self.cfg.release_wait)
+            g0, g1 = self.r.grip_for_gap(corners + self.cfg.m30_low_rel_gap), self.r.grip_for_gap(corners + 0.02)
+            n = max(1, self.cfg.m30_low_open_steps)
+            for i in range(1, n + 1):
+                yield from self._emit(np.zeros(6), g0 + (g1 - g0) * i / n)
+            return
         yield from self.release(rel_w, back=-0.06 * Rs[:, 2], n_wait=self.cfg.release_wait + 2)
         if self.cfg.press_seat and not self.inhand_reliable and tip_z < top - 0.02:
             yield from self.press_head(name, np.asarray(self._corrected(tgt)[:2], float), rest_uh + g.head_height)
@@ -2760,6 +2878,16 @@ class Teacher:
                 yield from self.press_head(name, np.asarray(self._corrected(tgt)[:2], float),
                                            rest_uh + g.head_height, v=self.cfg.press_chamfer_v,
                                            depth=self.cfg.press_chamfer_depth, slow_from=0.004)
+
+    def _lone_bolt_plan(self) -> bool:
+        """m30_lone_low: exactly one of the plan's goals moves a bolt."""
+        alias = getattr(self, "alias", {})
+        n = 0
+        for x in self.s.goals:
+            p = self.s.parts.get(alias.get(x.part, x.part))
+            if p is not None and p.shape == "bolt":
+                n += 1
+        return n == 1
 
     def _head_press_ok(self, name: str, seat, on: str = "") -> bool:
         """head_press gate: a head grasp of a listed kit into a hole, no washer; a single goal, or the last goal in
@@ -2905,6 +3033,10 @@ class Teacher:
         d = self._free_dir(name, 0.07)
         p0 = self.s.parts[name].pos
         land = np.array([p0[0] + 0.07 * d[0], p0[1] + 0.07 * d[1], self.s.table_z + g.lying_radius + 0.002])
+        if self.cfg.laydown_spots:
+            xy = self._laydown_spot(name, d)
+            if xy is not None:
+                land = np.array([xy[0], xy[1], land[2]])
         a_now = self.pose(name)[1][:, 0]
         h = np.array([a_now[0], a_now[1], 0.0])
         h = h / np.linalg.norm(h) if np.linalg.norm(h) > 0.2 else np.array([1.0, 0, 0])
@@ -2955,6 +3087,39 @@ class Teacher:
                     return
                 if i - reached_at >= 10:
                     return
+
+    def _laydown_spot(self, name: str, d0: np.ndarray) -> np.ndarray | None:
+        """(laydown_spots) The first clear landing xy for a lay-down of `name` (see TeacherConfig.laydown_spots)."""
+        p0 = np.asarray(self.s.parts[name].pos[:2], float)
+        fx = self.s.fixture
+        c, sn = math.cos(fx.yaw), math.sin(fx.yaw)
+        others = [np.asarray(o.pos[:2], float) for n, o in self.s.parts.items() if n != name]
+
+        def clear(xy: np.ndarray) -> bool:
+            if not (0.35 <= xy[0] <= 0.85 and -0.48 <= xy[1] <= 0.35):
+                return False
+            dx, dy = xy[0] - fx.x, xy[1] - fx.y
+            lx, ly = c * dx + sn * dy, -sn * dx + c * dy
+            if math.hypot(max(abs(lx) - fx.half_footprint[0], 0), max(abs(ly) - fx.half_footprint[1], 0)) < 0.04:
+                return False
+            return all(float(np.linalg.norm(xy - o)) >= 0.07 for o in others)
+
+        a0 = math.atan2(float(d0[1]), float(d0[0]))
+        for r in (0.09, 0.06, 0.12):
+            for da in (0, 30, -30, 60, -60, 90, -90, 120, -120):
+                a = a0 + math.radians(da)
+                xy = p0 + r * np.array([math.cos(a), math.sin(a)])
+                if clear(xy):
+                    return xy
+        home = np.array([0.62, -0.28])
+        u = home - p0
+        if float(np.linalg.norm(u)) > 1e-6:
+            u = u / float(np.linalg.norm(u))
+            for r in (0.08, 0.12, 0.16, 0.20):
+                xy = p0 + r * u
+                if clear(xy):
+                    return xy
+        return None
 
     def _laydown_capped(self, name: str) -> bool:
         """Camera sources, laydown_cap on: this part has been laid down for a re-grasp `laydown_cap` times."""
@@ -3782,6 +3947,8 @@ class Teacher:
                                and not (self.cfg.head_miss_fallback and name in self.head_missed))
                     if on_head:
                         self.grasp_kind = "head"
+                    self._m30_low = bool(on_head and self.cfg.m30_lone_low and g.kit_id == "bolt_m30x100"
+                                         and not goal.on and self._lone_bolt_plan())
                     yield from self.pick_lying_bolt(name, near_tip=(goal.pose == "standing"), on_head=on_head)
                 elif st == "standing" and seat is not None and seat.kind == TRAY:
                     self.grasp_kind = "coaxial"
@@ -3809,7 +3976,7 @@ class Teacher:
                     yield from self.look_at_base(goal.on)
                 if seat is None or seat.kind == HOLE:
                     self._centre_plan = (self.cfg.centre_washer, 90.0)
-                yield from self.pick_washer(name)
+                yield from self.pick_washer(name, wall=seat is None and bool(goal.on))
             if not self.grasped(name):
                 self.trace.events.append(f"{self.step}: {name} grasp missed")
                 if g.shape == WASHER and os.environ.get("RC_WASHER_SUPPORT_PLANE", "1") == "1":
@@ -4476,6 +4643,8 @@ class Teacher:
         self._pos0 = {n: np.array(p.pos, float) for n, p in self.s.parts.items()}   # step-0 estimates (ordered_look_first)
         self._goals_at_start = bool(goals)     # the judge-time wrapper restarts a controller that began with none
         self._round = 0
+        if self.cfg.topple_prepass and len(goals) > 1:
+            yield from self._topple_prepass(goals)
         budget = self.cfg.wd_goal_budget if (self.cfg.watchdog and self.cfg.wd_budget_main and len(goals) > 1) else 0
         while True:
             step0, retry = self.step, False
@@ -4539,6 +4708,33 @@ class Teacher:
             yield from self.watchdog(goals)
         while True:
             yield from self.hold(1)
+
+    def _topple_prepass(self, goals) -> Iterator[Action]:
+        """(topple_prepass) Every push the goals' parts need (an on-edge nut that is not grasped on edge, a standing
+        bolt going to a hole) before the first placement: a pushed part then has the other goals' time to settle and
+        be re-seen by the cameras, and no push happens next to a part already placed. Same tests as do_goal."""
+        for goal in goals:
+            name = self.alias.get(goal.part, goal.part)
+            if name not in self.s.parts or self.held is not None or self._goal_done(goal):
+                continue
+            g = self.s.parts[name].kit
+            seat = self.s.seats.get(goal.seat) if goal.seat else None
+            try:
+                st = self.state_of(name)
+                if g.shape == "nut" and st == "on_edge" and not self._onedge_grasp_ok(name, g, seat, st):
+                    self.pushes.setdefault(name, []).append(st)
+                    self.trace.events.append(f"{self.step}: {name} on edge: pushed over before any placement")
+                    self._reacq_lost = None
+                    yield from self.push_over_nut(name)
+                    self._reacq_skip(name)
+                elif g.shape == "bolt" and seat is not None and seat.kind == HOLE and (
+                        st == "standing" or (st == "tilted" and self.cfg.tilted_to_hole == "push")):
+                    self.pushes.setdefault(name, []).append(st)
+                    self.trace.events.append(f"{self.step}: {name} {st}: pushed over before any placement")
+                    yield from self.push_over_bolt(name)
+            except Exception as exc:  # noqa: BLE001
+                self.trace.events.append(f"{self.step}: {name} prepass error {type(exc).__name__}: {exc}")
+                self.held, self.T_sp = None, None
 
     def _park(self) -> Iterator[Action]:
         self._set_phase("done")
