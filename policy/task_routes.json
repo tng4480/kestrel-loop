@@ -1,0 +1,7 @@
+{
+  "default": {},
+  "routes": {
+    "1": {"speed_w3": false, "fast_contact": false, "speed_probe_v": true, "wob_tip_look": false},
+    "4": {"speed_w3": false, "fast_contact": false, "speed_probe_v": true, "wob_tip_look": false}
+  }
+}

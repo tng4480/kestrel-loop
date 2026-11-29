@@ -73,6 +73,39 @@ class TeacherPolicy(Policy):
         self.restarts = 0               # this episode's controller restarts after a teacher exception
         self._tr: dict[str, Any] = {}   # RC_GHOST_TRACE state for this episode
 
+    def _start_real(self, proprio: dict[str, Any]) -> bool:
+        """Real arm (True) or simulator, from this episode's first joint reading; only used by the task-routes
+        table's `real` entry. Anything unreadable counts as the simulator."""
+        try:
+            from ghost.kin import HOME_Q
+            from policy import task_routes
+            if not (task_routes.load(weights_dir()) or {}).get("real"):
+                return False
+            real = bool(task_routes.start_looks_real((proprio or {}).get("joint_pos"), HOME_Q))
+            self._say(f"task routes: start reading says {'REAL arm' if real else 'simulator'}")
+            return real
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _task_env(self, obs: dict[str, Any]) -> None:
+        """Task-routes `env` section: this task's RC_* variables for the episode (the last episode's are put back)."""
+        try:
+            from policy import task_routes
+            task_routes.load(weights_dir())
+            task_routes.apply_env(obs.get("task_id"))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _task_cfg(self, obs: dict[str, Any]):
+        """TeacherConfig for this task from the task-routes table; None (the default config) without a table."""
+        try:
+            from ghost.fastener_teacher import TeacherConfig
+            from policy import task_routes
+            task_routes.load(weights_dir())
+            return task_routes.cfg_for(obs.get("task_id"), TeacherConfig, real=bool(getattr(self, "_real", False)))
+        except Exception:  # noqa: BLE001  a bad table never costs an episode
+            return None
+
     # ------------------------------------------------------------ trace (public task ids only)
     def _say(self, text: str) -> None:
         try:
@@ -271,6 +304,8 @@ class TeacherPolicy(Policy):
         if ep != self._ep or step == 0:
             self._ep = ep
             self.view.reset(proprio)
+            self._task_env(obs)
+            self._real = self._start_real(proprio)
             self.state = None
             self.ctrl = None
             self._goals, self._ordered, self.plan_notes = None, False, []
@@ -311,7 +346,7 @@ class TeacherPolicy(Policy):
                 # would park forever): goals exist now, so start it again
                 self.ctrl = None
             if self.ctrl is None and self._make_controller is not None and self.state is not None:
-                self.ctrl = self._make_controller(self.view, self.state,
+                self.ctrl = self._make_controller(self.view, self.state, self._task_cfg(obs),
                                                   hint_fn=getattr(self._perception, "hint", None))
             if self.ctrl is not None:
                 dq, grip = self.ctrl.step(self.state, self.view)
