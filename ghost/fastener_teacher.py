@@ -260,6 +260,10 @@ class TeacherConfig:
                                 # or a bore centre further than this from the camera's, is not in its bore (64+16 b&n
                                 # reps: every seated bolt probed <= 2.8 mm; the two beside the bore: no wall, 11.2 mm):
                                 # not let go there and counted as placed, but laid down and grasped again from a fresh look
+    # issue #183 (flag, default off): substitute() may only try a part labelled the measured kit or the wanted one
+    # (the label-swap cases); never the nearest same-shape size. That fallback seated the washer_m16 decoy for 'the
+    # largest washer' when the washer_m20 grasp stalled (s6_11 s9710421: decoy in the tray zeroes the rep).
+    sub_size_guard: bool = True  # sub14: on (#184, no harm, removes the nearest-size decoy fallback)
     revisit_goals: bool = True  # after the first pass, come back to unmet goals while steps remain
     # issue #80, camera sources: a plan ordered only by weak sequencing ("A, then B"; planner order_cue == "weak") is a
     # SOFT order: goals still go in the stated order, but a goal that comes back unmet (stuck: misses, lay-downs, touch
@@ -393,6 +397,17 @@ class TeacherConfig:
     wd_budget_main: bool = False    # the same budget in the first rounds (before any park)
     wd_search: float = 0.03     # m: re-look viewpoint offset for a part whose grasps missed (0 = off)
     wd_sanity: bool = True      # camera sources: drop part estimates below the table (keep the last plausible one)
+    # speed lane (loss audit #4): looping episodes spend ~27% of steps re-measuring unchanged scenes. look_cap > 0:
+    # at most this many full perception looks per goal part per round (the grasp-hover tracking look, a pre-push
+    # relook, a seat verify, a watchdog search look, the washer-base look); past the cap the teacher acts on the
+    # estimate it already has instead of paying 6-12 held steps (plus the approach motion) for the same picture.
+    look_cap: int = 3  # sub14: on (#181, +0.7 [0.0,+1.6]);           # 0 = off (unbounded, the previous behaviour)
+    # wd_replace_max > 0: a forced near-miss re-place of a part whose residual is unchanged (< wd_replace_tol) from
+    # when it was last picked counts as futile; after this many futile picks the part is left as-is, and with no
+    # candidate left the watchdog parks for good (s6_11 s9710421: the same part re-placed every 16 steps at a
+    # constant 112.6 mm residual to the step limit).
+    wd_replace_max: int = 0     # 0 = off (unbounded re-places, the previous behaviour)
+    wd_replace_tol: float = 0.005   # residual change under this counts as unchanged (m; above re-look noise)
     # optional action noise (recording recovery data): std of joint-delta noise in rad, probability per step
     noise_std: float = 0.0
     noise_prob: float = 0.0
@@ -714,6 +729,8 @@ class Teacher:
             if n in self.placed:
                 continue
             rank = 0 if p.kit_id == measured else (1 if p.kit_id == want else 2)
+            if rank == 2 and self.cfg.sub_size_guard:
+                continue                # a size neither measured nor wanted: the instruction never asked for it
             size = abs(KIT[p.kit_id].width - KIT[want].width)
             cands.append((rank, size, n))
         return min(cands)[2] if cands else None
@@ -1053,10 +1070,12 @@ class Teacher:
                 self.platform = "sim"
             yield from self.go_high(g_open, hover_pose()[0], hover_pose()[1])
         yield from self.move(hover_pose, cfg.v_fast, grip=g_open, tol_p=0.004, tol_r=0.03)
-        self.src.hint(Hint.HOVER, name, self.step)
-        look = cfg.look_steps if self.inhand_reliable else max(cfg.look_steps, 12)
-        if look:            # a camera source re-looks (twice) from here: track its estimate while hovering
-            yield from self.move(hover_pose, cfg.v_near, grip=g_open, tol_p=0.0, tol_r=0.0, max_steps=look)
+        if self._look_open(name):
+            self._spend_look(name)
+            self.src.hint(Hint.HOVER, name, self.step)
+            look = cfg.look_steps if self.inhand_reliable else max(cfg.look_steps, 12)
+            if look:        # a camera source re-looks (twice) from here: track its estimate while hovering
+                yield from self.move(hover_pose, cfg.v_near, grip=g_open, tol_p=0.0, tol_r=0.0, max_steps=look)
         if self._onedge_abort_now(name):
             self._grasp_abort = name
             self._edge_abort[name] = self._edge_abort.get(name, 0) + 1
@@ -1511,11 +1530,40 @@ class Teacher:
                 best, best_cost = d, cost
         return best
 
+    def _look_open(self, name: str) -> bool:
+        """look_cap: may another full perception look be spent on this part this round? Truth sources and an off
+        cap always pass. A denied look is logged once per part per round."""
+        if self.cfg.look_cap <= 0 or self.inhand_reliable:
+            return True
+        key = (getattr(self, "_round", 0), self.alias.get(name, name))
+        if getattr(self, "_look_n", {}).get(key, 0) < self.cfg.look_cap:
+            return True
+        denied = getattr(self, "_look_denied", None)
+        if denied is None:
+            self._look_denied = denied = set()
+        if key not in denied:
+            denied.add(key)
+            self.trace.events.append(f"{self.step}: {name} look cap {self.cfg.look_cap} reached this round: "
+                                     f"acting on the existing estimate")
+        return False
+
+    def _spend_look(self, name: str) -> None:
+        if self.cfg.look_cap <= 0 or self.inhand_reliable:
+            return
+        key = (getattr(self, "_round", 0), self.alias.get(name, name))
+        d = getattr(self, "_look_n", None)
+        if d is None:
+            self._look_n = d = {}
+        d[key] = d.get(key, 0) + 1
+
     def relook(self, name: str, force: bool = False, at: np.ndarray | None = None) -> Iterator[Action]:
         """Camera sources: bring the wrist camera above the part's estimate (or above the point `at`) and hint
         HOVER, so the source re-looks at it from close before a skill that has no grasp hover of its own (a push)."""
         if self.inhand_reliable or not (self.cfg.relook_push or force) or name not in self.s.parts:
             return
+        if not self._look_open(name):
+            return
+        self._spend_look(name)
         self._set_phase(f"relook:{name}")
         p, _R = self.pose(name)
         k = self.s.parts[name].kit
@@ -2183,8 +2231,9 @@ class Teacher:
             pre = np.array([*xy(), pre[2]])
             yield from self.move(lambda: self.site_for_part(pre, Rp), self.cfg.v_near, grip=0.0, tol_p=0.0015,
                                  tol_r=0.01, settle=0.01, max_steps=40)
-        if base and not self.inhand_reliable and not skip_look:
+        if base and not self.inhand_reliable and not skip_look and self._look_open(base):
             # the base part has had no close look yet: look at it now
+            self._spend_look(base)
             self.src.hint(Hint.HOVER, base, self.step)
             yield from self.hold(12, 0.0)
             pre = np.array([*xy(), pre[2]])
@@ -2482,6 +2531,9 @@ class Teacher:
     def verify_look(self, name: str, seat) -> Iterator[Action]:
         """Point the wrist camera down at the seat from ~22 cm above it and tell the source (Hint.VERIFY), so a
         camera source can check the part in its seat before the teacher decides to retry."""
+        if not self._look_open(name):
+            return
+        self._spend_look(name)
         self._set_phase(f"verify:{name}")
         p, R = self.site_cmd()
         Rs = self._topdown_R(R[:, 1])
@@ -3488,6 +3540,9 @@ class Teacher:
         spots = self.miss_spots.get(name) or ([self.suspect[name]] if name in self.suspect else [])
         if not spots or self.cfg.wd_search <= 0 or name not in self.s.parts or self.inhand_reliable:
             return
+        if not self._look_open(name):
+            return
+        self._spend_look(name)
         spot = np.asarray(spots[-1], float)
         r = self.cfg.wd_search
         for j in range(2):
@@ -3538,7 +3593,33 @@ class Teacher:
                                key=lambda g: (self._wd_tightness(g), -self._wd_residual(g)))
                 if not cands:
                     return
+                if cfg.wd_replace_max > 0:
+                    # a re-place that left the residual where the last pick of the same part left it is futile
+                    # (the unchanged-residual loop: the same part re-placed every pass to the step limit). After
+                    # wd_replace_max futile picks a part is left as-is; with nobody left to try, park for good.
+                    fut = getattr(self, "_wd_replace_fut", None)
+                    if fut is None:
+                        self._wd_replace_fut = fut = {}
+                    lastr = getattr(self, "_wd_replace_res", None)
+                    if lastr is None:
+                        self._wd_replace_res = lastr = {}
+                    live = []
+                    for g in cands:
+                        r = self._wd_residual(g)
+                        if g.part in lastr and abs(r - lastr[g.part]) < cfg.wd_replace_tol:
+                            fut[g.part] = fut.get(g.part, 0) + 1
+                        elif g.part in lastr:
+                            fut[g.part] = 0
+                        if fut.get(g.part, 0) < cfg.wd_replace_max:
+                            live.append(g)
+                    if not live:
+                        self.trace.events.append(f"{self.step}: wd re-places futile (residual unchanged "
+                                                 f"{cfg.wd_replace_max}x per goal): parking")
+                        return
+                    cands = live
                 force = cands[k % len(cands)]
+                if cfg.wd_replace_max > 0:
+                    self._wd_replace_res[force.part] = self._wd_residual(force)
                 self._wd_force = force.part
                 reopen = [force]
                 self.trace.events.append(f"{self.step}: wd all goals look seated: re-place {force.part} "
