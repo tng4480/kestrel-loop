@@ -52,7 +52,7 @@ class ArmBase:
             dq, _ = self._dls(q1, p_w, R_w)
             q1 = q1 + dq
         dq = q1 - q
-        k = float(np.max(np.abs(dq) / STEP_SAFE))
+        k = float(np.max(np.abs(dq) / (getattr(self, "step_safe", 0.0) or STEP_SAFE)))
         if k > 1.0:
             dq = dq / k
         q_new = np.clip(q + dq, self.lo + 1e-3, self.hi - 1e-3)
