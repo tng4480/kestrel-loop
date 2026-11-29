@@ -155,6 +155,11 @@ ONEDGE_FG_BRIGHTER = os.environ.get("RC_ONEDGE_FG_BRIGHTER", "1") != "0"   # for
 ONEDGE_TO_EDGE_MARGIN, ONEDGE_TO_FLAT_MARGIN = 0.10, 0.05
 
 
+# RC_EPISODE_RESET (default on; 0 = the pre-sub16 behaviour, for A/B only): Estimator._reset_episode at every new
+# episode, so a repetition never reads hints / the held part / the plan left by the one before it (audit #15).
+EPISODE_RESET = os.environ.get("RC_EPISODE_RESET", "1") != "0"
+
+
 def _decode(img) -> np.ndarray | None:
     if img is None:
         return None
@@ -210,6 +215,25 @@ class Estimator:
         self.stale_steps = 20
         self.log: list[dict] = []
 
+    def _reset_episode(self) -> None:
+        """Everything a repetition leaves behind that the next one would read (audit #15). The judged runner plays a
+        task's repetitions (and 3 warm-up calls before them) through ONE policy process, and the engine ends a
+        repetition the moment it succeeds: usually between the GRASPED hint and the RELEASED one (so `held` stayed
+        set: no periodic refresh in the next repetition until its first grasp) or right after RELEASED (so the hint
+        was still queued: at step 1 of the next repetition the part of that name was moved to the palm's xy at
+        home). Dev harnesses build a new Estimator per episode and never saw either."""
+        self.pending = []
+        self.held = None
+        self.followup = None
+        self._last_wrist = None
+        self.last_full = -10**9
+        self.fixture_info = None
+        self.log = []
+        self.cams0 = {}
+        self._order_cue = ""
+        self._plan_missing, self._plan_missing_kinds, self._plan_instr = 0, [], ""
+        self.relook_along = None
+
     # ----------------------------------------------------------------- public
     def hint(self, event: str, part: str, step: int) -> None:
         if event.startswith("expect:"):
@@ -234,6 +258,8 @@ class Estimator:
             self._edge_axis = {}
             self._expect = {}
             self._open_claim = None
+            if EPISODE_RESET:
+                self._reset_episode()
             self._full(obs, step, first=True)
         elif self.pending:
             ev, part, _ = self.pending.pop(0)
