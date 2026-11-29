@@ -46,7 +46,10 @@ RESTART_MAX = 12
 # RC_GHOST_TRACE=1: compact stdout lines for the PUBLIC task ids only (a scene line, one roll-up line per
 # TRACE_EVERY steps, every exception, an end line). Budget: <= ~16 lines and ~4 KiB per repetition.
 TRACE = os.environ.get("RC_GHOST_TRACE", "0") == "1"
-TRACE_TASKS = ("bolt_to_tray", "bolt_and_nut_to_fixture")
+TRACE_TASKS = ("bolt_to_tray", "bolt_and_nut_to_fixture",
+               *[t.strip() for t in os.environ.get("RC_GHOST_TRACE_TASKS", "").split(",") if t.strip()])
+# RC_GHOST_TRACE_PHASES=1 (diagnostics): the END line also lists every phase with its step span, and the events
+TRACE_PHASES = os.environ.get("RC_GHOST_TRACE_PHASES", "0") == "1"
 TRACE_EVERY = 100
 GOAL_VIEWS = os.environ.get("RC_GOAL_VIEWS", "1") == "1"     # ghost/goal_views.py cross-check (on since sub6; RC_GOAL_VIEWS=0 turns it off)
 
@@ -78,7 +81,9 @@ class TeacherPolicy(Policy):
             pass
 
     def _trace_on(self, obs: dict[str, Any]) -> bool:
-        return TRACE and str(obs.get("task_id") or "") in TRACE_TASKS
+        extra = {t for t in os.environ.get("RC_GHOST_TRACE_TASKS", "").split(",") if t}
+        tid = str(obs.get("task_id") or "")
+        return TRACE and (tid in TRACE_TASKS or tid in extra)
 
     def _trace_exc(self, where: str, step: Any) -> None:
         tr = self._tr
@@ -126,6 +131,7 @@ class TeacherPolicy(Policy):
         t = getattr(self.ctrl, "teacher", None)
         if t is None or not isinstance(step, int):
             return
+        tr["t"] = t
         tr["last"] = (step, getattr(t, "phase", "-"), len(getattr(t, "placed", {}) or {}),
                       bool(getattr(self.ctrl, "done", False)))
         ended = tr["last"][3] and not tr.get("done_said")
@@ -155,6 +161,12 @@ class TeacherPolicy(Policy):
             step, phase, placed, done = tr["last"]
             self._say(f"ep={tr.get('ep')} END last_step={step} phase={phase} placed={placed} done={int(done)} "
                       f"err={self.errors - tr.get('err0', 0)} restarts={self.restarts} act_s={self.ep_compute:.1f}")
+            t = tr.get("t")
+            if TRACE_PHASES and t is not None:
+                ph = list(t.trace.phases) + [(step, "END")]
+                spans = ",".join(f"{a}:{n}+{b - a}" for (a, n), (b, _n) in zip(ph, ph[1:]))
+                self._say(f"ep={tr.get('ep')} PHASES {spans[:6000]}")
+                self._say(f"ep={tr.get('ep')} EVENTS {' | '.join(str(e)[:120] for e in t.trace.events)[:6000]}")
 
     def load(self) -> None:
         if TRACE:
