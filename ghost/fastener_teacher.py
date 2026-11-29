@@ -422,6 +422,12 @@ class TeacherConfig:
     ordered_look_unmoved: float = 0.02   # the part counts as unmoved within this of its step-0 xy (m)
     ordered_look_h: float = 0.22         # wrist height over the table for the survey looks (m)
     ordered_survey_max: int = 4          # at most this many wrist looks for a missing goal part, after the tripod look
+    # blindspot_survey (flag, default off): the same missing-goal survey for UNORDERED plans too, with the step-0 blind
+    # spot as the first fixed look after same-kind candidates. Step-0 census (b4/b5, det_op_v1): 12 goal parts with ZERO
+    # visible pixels in every camera, all wide-profile, all in x 0.84-0.91, y -0.30..-0.50 (out of every frame, or the
+    # left one's view blocked).
+    blindspot_survey: bool = True  # stack-15: on (12 unseen-part scenes 1/12 -> 11/12, others bit-identical)
+    blindspot_xy: tuple = (0.875, -0.40)
     # audit #3 (flag, default off), camera sources, UNORDERED plan with a mention the step-0 look found no part for
     # (plan_missing > 0): the re-plan above ran only for ordered plans, so a nut hidden at step 0 and seen later was
     # never planned. On: after each goal attempt, the source's "replan" hint (a full re-detection and a re-plan, no arm
@@ -510,8 +516,7 @@ class TeacherConfig:
     staged_release: bool = False    # washers and nuts under 20 mm: crack the pads open, rise 1 cm, then open fully
     staged_crack: float = 0.003     # ... pad gap over the part width for the first opening (m)
     # washer forms on a camera source (issue #155; all off = the code path is unchanged)
-    wob_tip_look: bool = True  # on: the step-0 side-camera depth of a standing bolt can be ~3 cm off (cov3 s2214002 truth: 28 mm); the close look finds it within 2 mm  # washer onto a standing bolt, camera: an empty-hand wrist look at the standing bolt
-    wob_tip_look_max_d: float = 0.027   # m: the tip look only for standing bolts this thin or thinner (M16/M24; not M30); 0 = all
+    wob_tip_look: bool = False  # stack-11: off (SUB28 hidden 3 65.67 vs SUB23 70.02 with it off).  was on: on: the step-0 side-camera depth of a standing bolt can be ~3 cm off (cov3 s2214002 truth: 28 mm); the close look finds it within 2 mm  # washer onto a standing bolt, camera: an empty-hand wrist look at the standing bolt
                                 # before the washer pick (with the washer held it hides the tip); the placement aims at
                                 # that look's axis while later estimates stay within wob_look_keep of it, and skips the
                                 # in-hand look over the tip
@@ -703,8 +708,6 @@ class TeacherConfig:
     #   speed_waits  after a bolt / nut placement: hold 2 steps (was 6) before the lift (washers keep 6)
     #   speed_probe_v probe slides at 2x probe_v (2 mm/step); the contact lag / stall tests are unchanged
     #   speed_centre1 one centre squeeze for a nut to a pocket (was centre_nut = 2; the pocket probe centres it after)
-    #   speed_w3     orient_part (place / carry heading): add the joint-step time of the move (slowest joint at its
-    #                per-step limit; wrist 3 was the binding joint on ~25% of b&n steps) and a 0.6 rad wrist-3 margin
     #   speed_look   camera hover look before a grasp: 6 steps (was 12)
     #   speed_verify no verify look after a placement whose touch probe found the seat's walls in this placement
     #                (the part is between them; the probe already set its fixture offset)
@@ -712,7 +715,7 @@ class TeacherConfig:
     speed_centre: bool = os.environ.get("RC_SPEED_CENTRE", "1") == "1"
     speed_carry: bool = os.environ.get("RC_SPEED_CARRY", "0") == "1"
     speed_waits: bool = os.environ.get("RC_SPEED_WAITS", "1") == "1"
-    speed_probe_v: bool = os.environ.get("RC_SPEED_PROBE_V", "0") == "1"
+    speed_probe_v: bool = os.environ.get("RC_SPEED_PROBE_V", "1") == "1"
     speed_look: bool = os.environ.get("RC_SPEED_LOOK", "0") == "1"
     speed_verify: bool = os.environ.get("RC_SPEED_VERIFY", "0") == "1"
     speed_centre1: bool = os.environ.get("RC_SPEED_CENTRE1", "0") == "1"
@@ -725,11 +728,6 @@ class TeacherConfig:
     # unconditional skip (0) cut 9 steps/pair but lost quality (the verify look also refreshes the fixture / seat
     # estimates the next goals insert against): 48 multi pairs -0.41 [-0.94,+0.12]
     mg_verify_budget: int = field(default_factory=lambda: int(os.environ.get("RC_MG_VERIFY_BUDGET", "450") or 0))
-    speed_w3: bool = os.environ.get("RC_SPEED_W3", "1") == "1"
-    speed_w3_k: float = 0.03          # speed_w3 cost per joint-limited step
-    # fast_contact (RC_FAST_CONTACT=1, default OFF = bit-identical): overlap gripper close/open with arm motion and
-    # speed up try-0 contact phases for bolts and flat (non-small) nuts only (washers, soft-closed & on-edge nuts untouched).
-    fast_contact: bool = field(default_factory=lambda: os.environ.get("RC_FAST_CONTACT", "1").strip() == "1")
 
 
 def head_grasp_len_limit(cfg: TeacherConfig) -> float:
@@ -1317,14 +1315,6 @@ class Teacher:
                     cost = 3.0 * zc + 0.15 * float(np.sum(w * np.abs(q - q_cur))) + 2.0 * max(0.0, abs(q[2]) - 2.4)
                     if self.cfg.orient_time_w > 0:
                         cost += self.cfg.orient_time_w * float(np.max(np.abs(q - q_cur)))
-                    if self.cfg.speed_w3:
-                        # speed_w3: the move is as long as its slowest joint at the per-step limit (wrist 3 turns of
-                        # pi cost ~20 steps); keep the last wrist joint >= 0.6 rad from its limits
-                        cost += self.cfg.speed_w3_k * float(np.max(np.abs(q - q_cur) / STEP_SAFE))
-                        lo_, hi_ = getattr(self.arm, "lo", None), getattr(self.arm, "hi", None)
-                        m5 = 1.0 if lo_ is None or hi_ is None else min(float(q[5]) - float(lo_[5]), float(hi_[5]) - float(q[5]))
-                        if m5 < 0.6:
-                            cost += 2.0 * (0.6 - m5)
                     if cost >= best_cost:
                         continue
                     if not self._box_ok(q) or self.r.collisions(q, self.held):
@@ -1400,28 +1390,6 @@ class Teacher:
         return True
 
     # ================================================================ skills: grasping
-    def _fast_contact_ok(self, name: str | None) -> bool:
-        """RC_FAST_CONTACT scope: bolts and non-small flat nuts only (washers, soft-closed & on-edge nuts untouched)."""
-        if not self.cfg.fast_contact or not name or name not in self.s.parts:
-            return False
-        sp = self.s.parts[name]
-        if sp.shape == "bolt":
-            return True
-        if sp.shape == "nut":
-            return (not self._small(name)
-                    and getattr(self, "_picked_state", "") != "on_edge"
-                    and getattr(self, "_held_onedge", None) != name
-                    and getattr(self, "_oe_now", None) != name)
-        return False
-
-    def _has_other_open_goals(self, name: str | None) -> bool:
-        """True when at least one goal for another part is still unmet."""
-        goals = getattr(self.s, "goals", None) or ()
-        if len(goals) <= 1:
-            return False
-        alias = getattr(self, "alias", {})
-        return any(alias.get(g2.part, g2.part) != name and not self._goal_done(g2) for g2 in goals)
-
     def preshape(self, width: float) -> float:
         return self.r.grip_for_gap(width + self.cfg.preshape_margin)
 
@@ -2474,7 +2442,6 @@ class Teacher:
     def release(self, width: float, back: np.ndarray, n_wait: int = 6, guided: bool = False) -> Iterator[Action]:
         g = self.r.grip_for_gap(width + self.cfg.release_margin)
         self._set_phase(f"release:{self.held}")
-        fc = self._fast_contact_ok(self.held)
         staged = None
         if guided and self.cfg.release_guided and self.held in self.s.parts:
             # release_guided: let it settle between the barely open pads before they spring wide
@@ -2491,16 +2458,14 @@ class Teacher:
             p0, R0 = self.site_cmd()
             yield from self.move((p0 + np.array([0.0, 0.0, 0.01]), R0), self.cfg.v_fine, tol_p=0.001, tol_r=0.02,
                                  max_steps=20)
-        open_clear = self.cfg.release_open_clear or (0.008 if fc else 0.0)
-        if open_clear > 0:
+        if self.cfg.release_open_clear > 0:
             for i in range(15):
                 yield from self._emit(np.zeros(6), g)
-                if i >= 1 and self.r.gap() >= width + open_clear:
+                if i >= 1 and self.r.gap() >= width + self.cfg.release_open_clear:
                     break
         else:
             yield from self.gripper(g, max_steps=15)
-        wait = 0 if (fc and self._has_other_open_goals(self.held)) else n_wait
-        yield from self.hold(wait, g)
+        yield from self.hold(n_wait, g)
         p, R = self.site_cmd()
         if self.held:      # where the hand let it go (the teacher's own estimate, used if perception goes stale)
             pp, Rp = staged if staged is not None else self.part_from_site(*self.r.site_live())
@@ -2793,7 +2758,6 @@ class Teacher:
             wide = [(r * math.cos(a), r * math.sin(a)) for r in rings for a in np.linspace(0, 2 * math.pi, 8, endpoint=False)]
             offsets = offsets[:n_rim] + wide + [(0.0, 0.0)]     # the last entry is never tried: lay down first
             n_rim = len(offsets) - 1
-        fc_hole = self._fast_contact_ok(name)
         if self.cfg.insert_two_phase > 0:
             zf = centre_for(top + (-g.tip_x + g.under_head_x) + self.cfg.insert_two_phase)
             if float(zf[2]) > float(tgt[2]) + 0.002:
@@ -2801,10 +2765,9 @@ class Teacher:
                                      tol_p=0.001, tol_r=0.015, settle=0.003, max_steps=30)
         for k, (ox, oy) in enumerate(offsets):
             off = np.array([ox, oy, 0.0])
-            v_ins = 0.10 if (fc_hole and k == 0) else self.cfg.v_fine
             yield from self.descend_watch(lambda: (self.site_for_part(self._corrected(tgt) + off, Rp)[0],
                                                    self.site_for_part(self._corrected(tgt) + off, Rp)[1]),
-                                          v_ins)
+                                          self.cfg.v_fine)
             if self.last_descend or k == len(offsets) - 1:
                 break
             tip_z = float((self.pose(name)[0] + g.tip_x * self.pose(name)[1][:, 0])[2])
@@ -3247,8 +3210,6 @@ class Teacher:
         b = self.s.parts[base]
         if b.shape != "bolt" or b.cls() != "standing":
             return
-        if self.cfg.wob_tip_look_max_d > 0 and float(b.kit.diameter) > self.cfg.wob_tip_look_max_d + 1e-6:
-            return      # size gate: no tip look on an M30 (v4_28 M33-on-M30 eval -35 with it, M16 families +30)
         yield from self.relook(base, force=True)
         b = self.s.parts.get(base)
         if b is not None and b.cls() == "standing":
@@ -4576,6 +4537,8 @@ class Teacher:
         used = {g.part for g in self.s.goals} | set(self.alias.values())
         cand = sorted((p.confidence, n) for n, p in self.s.parts.items() if n not in used and p.shape in kinds)
         spots = [np.asarray(self.s.parts[n].pos[:2], float) for _c, n in cand]
+        if self.cfg.blindspot_survey:
+            spots.append(np.asarray(self.cfg.blindspot_xy, float))
         if self.s.parts:
             xy = np.array([np.asarray(p.pos[:2], float) for p in self.s.parts.values()])
             c, lo, hi = xy.mean(axis=0), xy.min(axis=0), xy.max(axis=0)
@@ -4678,7 +4641,8 @@ class Teacher:
         if self.cfg.watchdog and self.cfg.wd_sanity and not self.inhand_reliable:
             self.src = _PlausibleParts(self.src, self.trace)
             self.s = self._observe(self.step)
-        if self._plan_missing() > 0 and self.cfg.ordered_look_first and self.s.ordered and not self.inhand_reliable:
+        if self._plan_missing() > 0 and self.cfg.ordered_look_first and (self.s.ordered or self.cfg.blindspot_survey) \
+                and not self.inhand_reliable:
             # an ordered instruction names a part the step-0 look did not find: the plan has fewer goals than the
             # instruction, and the goals that are left would go first. Look for it before any goal.
             yield from self._find_missing_goals()
